@@ -84,7 +84,9 @@
 
 ## Clean up space
 
-Click **Clean up** on the dashboard. Monitoring stays read-only. Cleanup lists individual local disk images and flat installer packages directly in Downloads, Homebrew bottle downloads and Xcode build activity logs. No files are preselected. Check the full paths in **Review cleanup** before continuing.
+Select a file in **Explore → Items** and click **Add to cleanup** in the inspector. Keep browsing to add more, or click **Remove from cleanup** to undo a selection. The dashboard’s **Clean up** button shows the count and opens the picker. Only files you queued and DiskPulse can still verify start checked. Closing the picker clears the selection.
+
+You can also open **Clean up** directly. It lists local disk images and flat installer packages directly in Downloads, Homebrew bottle downloads and Xcode build activity logs. System-managed simulator images stay protected. Check the full paths in **Review cleanup** before continuing.
 
 - **Move to Trash** keeps the files on disk. Use **Put back** in the same session to restore them, or delete only this batch permanently. Closing the sheet ends in-app recovery. DiskPulse never empties your entire Trash.
 - If you stop a batch or a file cannot be restored or deleted from Trash, use **Review remaining…** before closing. DiskPulse rechecks unresolved files and requires a new confirmation for permanent deletion.

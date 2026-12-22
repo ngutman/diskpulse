@@ -6,6 +6,7 @@ import DiskPulseCore
 final class CleanupSession: Identifiable {
     enum Step { case loading, choose, checking, review, confirming, working, trash, finished }
     private let store: any CleanupStore
+    private let queued: Set<UUID>
     let simulated: Bool
     var category: CleanupCategory
     private(set) var step = Step.loading
@@ -28,12 +29,14 @@ final class CleanupSession: Identifiable {
     var selected: [CleanupFile] { inventory.files.filter { selection.contains($0.id) } }
     var change: Int64? { after?.change(since: before) }
 
-    init(store: any CleanupStore, category: CleanupCategory = .installers) {
+    init(store: any CleanupStore, category: CleanupCategory = .installers, queued: Set<UUID> = []) {
         self.store = store
+        self.queued = queued
         self.category = category
         simulated = store is CleanupDemo
         if simulated {
             inventory = CleanupDemo.sample
+            selectQueuedFiles()
             step = .choose
         }
     }
@@ -50,7 +53,17 @@ final class CleanupSession: Identifiable {
         guard step == .loading else { return }
         inventory = await store.discover()
         filterExcluded()
+        selectQueuedFiles()
         step = .choose
+    }
+
+    private func selectQueuedFiles() {
+        guard !queued.isEmpty else { return }
+        selection = queued.intersection(inventory.files.map(\.id))
+        if selection.count != queued.count {
+            inventory.notices.append("Some queued files changed or are unavailable. They were left unselected.")
+        }
+        inventory.files = selected + inventory.files.filter { !selection.contains($0.id) }
     }
 
     private func filterExcluded() {
@@ -102,12 +115,21 @@ final class CleanupSession: Identifiable {
         total = files.count
         stopping = false
         var checkedIssues = issues
-        for file in files {
-            if stopping || Task.isCancelled { break }
-            let message = await store.check(file.id)
-            checkedIssues[file.id] = message
-            if message == nil { ready.append(file) }
-            progress += 1
+        // Bound simultaneous process walks. Reassemble the original review order below.
+        await withTaskGroup(of: (UUID, String?).self) { group in
+            var remaining = files.makeIterator()
+            for _ in 0..<min(files.count, 4) {
+                guard let file = remaining.next() else { break }
+                group.addTask { [store] in (file.id, await store.check(file.id)) }
+            }
+            for await (id, message) in group {
+                if stopping || Task.isCancelled { group.cancelAll(); break }
+                checkedIssues[id] = message
+                progress += 1
+                if let file = remaining.next() {
+                    group.addTask { [store] in (file.id, await store.check(file.id)) }
+                }
+            }
         }
         if stopping || Task.isCancelled {
             ready.removeAll()
@@ -115,6 +137,7 @@ final class CleanupSession: Identifiable {
             return
         }
         issues = checkedIssues
+        ready = files.filter { checkedIssues[$0.id] == nil }
         step = fromTrash ? (ready.isEmpty ? .finished : .trash) : .review
     }
 
@@ -178,8 +201,8 @@ final class CleanupSession: Identifiable {
             let completed = Set(succeeded.map(\.id))
             pendingTrash.removeAll { completed.contains($0.id) }
         }
-        ready = action == .trash && !stopping ? succeeded : []
         if action.permanent { after = await store.reading() }
+        ready = action == .trash && !stopping ? succeeded : []
         step = ready.isEmpty ? .finished : .trash
     }
 

@@ -128,6 +128,7 @@ package actor CleanupExecutor: CleanupStore {
     private let home: String
     package nonisolated let exclusions: CleanupExclusions
     private var records = [UUID: Record]()
+    private var queued = [String: Record]()
     private var reviewed = Set<UUID>()
     private let collector = APFSVolumeCollector()
 
@@ -150,7 +151,34 @@ package actor CleanupExecutor: CleanupStore {
     }
     #endif
 
+    private func candidate(_ category: CleanupCategory, parent: Directory, name: String) -> Record? {
+        let full = parent.path + "/" + name
+        guard category.allows(name), !exclusions.contains(full), let stamp = try? parent.file(name) else { return nil }
+        let file = CleanupFile(category: category, path: "~" + full.dropFirst(home.count),
+                               bytes: stamp.blocks * 512, modified: Date(timeIntervalSince1970: Double(stamp.modified)))
+        return Record(file: file, originalFolder: parent.path, originalParent: parent.inode, stamp: stamp)
+    }
+
+    /// Capture identity at the click. Only a fresh discovery can issue a reviewable ID.
+    package func queue(_ item: ClassifiedItem) -> CleanupFile? {
+        var data = stat()
+        guard let location = CleanupCategory.candidate(item, home: home),
+              lstat("/System/Volumes/Data", &data) == 0,
+              let root = try? Directory(home, device: data.st_dev) else { return nil }
+        let full = (home + location.path.dropFirst()) as NSString
+        guard let parent = try? Directory(full.deletingLastPathComponent, device: root.device),
+              let record = candidate(location.category, parent: parent, name: full.lastPathComponent),
+              record.file.bytes == item.allocatedBytes, record.stamp.size == item.logicalBytes else { return nil }
+        if let date = item.modifiedAt {
+            let modified = Double(record.stamp.modified) + Double(record.stamp.modifiedNS) / 1e9
+            guard abs(date.timeIntervalSince1970 - modified) < 0.000001 else { return nil }
+        }
+        queued[record.file.path] = record
+        return record.file
+    }
+
     package func discover() -> CleanupInventory {
+        defer { queued.removeAll() }
         records.removeAll()
         reviewed.removeAll()
         var result = CleanupInventory()
@@ -179,13 +207,12 @@ package actor CleanupExecutor: CleanupStore {
                     do { parent = try Directory(folder, device: root.device) }
                     catch DirectoryError.missing { continue }
                     let names = try parent.names(limit: remaining)
-                    for name in names.prefix(remaining) where category.allows(name) {
-                        let full = folder + "/" + name
-                        guard !exclusions.contains(full), let stamp = try? parent.file(name) else { continue }
-                        let file = CleanupFile(category: category, path: "~" + full.dropFirst(home.count),
-                            bytes: stamp.blocks * 512, modified: Date(timeIntervalSince1970: Double(stamp.modified)))
-                        records[file.id] = Record(file: file, originalFolder: folder, originalParent: parent.inode, stamp: stamp)
-                        result.files.append(file)
+                    for name in names.prefix(remaining) {
+                        guard var record = candidate(category, parent: parent, name: name) else { continue }
+                        if let pick = queued[record.file.path], pick.stamp == record.stamp,
+                           pick.originalParent == parent.inode { record = pick }
+                        records[record.file.id] = record
+                        result.files.append(record.file)
                     }
                     remaining -= min(remaining, names.count)
                 }
@@ -220,11 +247,12 @@ package actor CleanupExecutor: CleanupStore {
         }
         let dir = try Directory(path, device: stamp.device, inode: record.trashParent ?? record.originalParent)
         guard try dir.file(name) == stamp else { throw Blocked("File changed since selection.") }
-        try ensureIdle(full)
+        // The process walk is blocking. Independent reviews can run it off the store actor.
+        try await Task.detached(priority: .userInitiated) { try Self.ensureIdle(full) }.value
         return dir
     }
 
-    private func ensureIdle(_ path: String) throws {
+    private static func ensureIdle(_ path: String) throws {
         var pid: pid_t = 0
         guard proc_listpidspath(UInt32(PROC_ALL_PIDS), 0, path, UInt32(PROC_LISTPIDSPATH_EXCLUDE_EVTONLY),
                                 &pid, Int32(MemoryLayout<pid_t>.size)) == 0 else {
@@ -327,8 +355,13 @@ package actor CleanupExecutor: CleanupStore {
             #if DEBUG
             if case .remove = operation { beforeUnlink?() }
             #endif
-            // Older kernels lack AT_NODELETEBUSY. Recheck after the public path is gone.
-            try ensureIdle(holding.path + "/" + name)
+            // For permanent removal, the kernel can check for busy files atomically.
+            // Moves and older systems still need the second process walk after the claim.
+            var flags: Int32 = 0
+            #if compiler(>=6.4)
+            if #available(macOS 27, *), case .remove = operation { flags = AT_NODELETEBUSY }
+            #endif
+            if flags == 0 { try Self.ensureIdle(holding.path + "/" + name) }
             let committed: Void? = try exclusions.allowing(paths) {
                 guard source.stillAtPath, holding.stillAtPath, (try? holding.file(name)) == captured else {
                     throw Blocked("File or folder changed during the move.")
@@ -340,11 +373,9 @@ package actor CleanupExecutor: CleanupStore {
                         throw Blocked(errno == EEXIST ? "Destination already exists. Nothing overwritten." : "Move denied or unavailable.")
                     }
                 case .remove:
-                    var flags: Int32 = 0
-                    #if compiler(>=6.4)
-                    if #available(macOS 27, *) { flags = AT_NODELETEBUSY }
-                    #endif
-                    guard unlinkat(holding.fd, name, flags) == 0 else { throw Blocked("Deletion failed.") }
+                    guard unlinkat(holding.fd, name, flags) == 0 else {
+                        throw Blocked(errno == EBUSY ? "File in use." : "Deletion failed.")
+                    }
                 }
             }
             guard committed != nil else { throw Blocked("Excluded in Settings.") }
@@ -372,6 +403,7 @@ package actor CleanupExecutor: CleanupStore {
     }
 
     package func reading() async -> CleanupReading? {
+        if let reading = await APFSVolumeCollector.cleanupReading() { return reading }
         guard let snapshot = try? await collector.collectContainerSnapshot() else { return nil }
         return CleanupReading(container: snapshot.containerReference, capacity: snapshot.capacityCeilingBytes,
                               free: snapshot.strictFreeBytes, timestamp: snapshot.timestamp)

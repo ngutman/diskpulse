@@ -138,6 +138,9 @@ private struct SettingsCommands: Commands {
                   scheme: .dark, url: directory.appendingPathComponent("11-cleanup-confirmation.png"))
         try write(MenuBarPopoverView(model: model), size: CGSize(width: 356, height: 430), scheme: .dark,
                   url: directory.appendingPathComponent("08-menubar-popover-dark.png"))
+        model.dimension = .items
+        model.query = "Downloads"
+        try save("12-explore-cleanup", .explore)
     }
 
     private static func write(_ view: some View, size: CGSize, scheme: ColorScheme, url: URL) throws {

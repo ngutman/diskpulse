@@ -162,6 +162,20 @@ public actor APFSVolumeCollector: VolumeCollecting {
         }
     }
 
+    /// Cleanup needs just the startup Data volume's container, not the inventory of every attached disk.
+    static func cleanupReading() async -> CleanupReading? {
+        guard let data = await run("/usr/sbin/diskutil", ["info", "-plist", "/System/Volumes/Data"]) else { return nil }
+        return parseCleanupReading(data)
+    }
+
+    static func parseCleanupReading(_ data: Data) -> CleanupReading? {
+        guard let info = try? plist(data), info["Internal"] as? Bool == true,
+              let container = info["APFSContainerReference"] as? String,
+              let capacity = info["APFSContainerSize"] as? Int64,
+              let free = info["APFSContainerFree"] as? Int64 else { return nil }
+        return CleanupReading(container: container, capacity: capacity, free: free)
+    }
+
     package static func attachedDiskImages() async -> [String]? {
         guard let data = await run("/usr/bin/hdiutil", ["info", "-plist"]),
               let images = try? plist(data)["images"] as? [Plist] else { return nil }

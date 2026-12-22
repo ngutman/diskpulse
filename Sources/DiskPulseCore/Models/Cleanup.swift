@@ -14,6 +14,30 @@ package enum CleanupCategory: String, CaseIterable, Sendable {
         }
     }
 
+    package static func location(_ path: String, home: String = NSHomeDirectory()) -> (category: Self, path: String)? {
+        let path = RuleEngine.normalizedPath(path, home: home)
+        guard let category = allCases.first(where: {
+            path == "~/" + $0.root || path.hasPrefix("~/" + $0.root + "/")
+        }) else { return nil }
+        return (category, path)
+    }
+
+    /// Match only the exact directory layouts enumerated by discovery.
+    package static func candidate(_ item: ClassifiedItem, home: String = NSHomeDirectory()) -> (category: Self, path: String)? {
+        guard !item.isRemainder, !item.path.hasSuffix("/"), item.allocatedBytes > 0,
+              item.flags.intersection([.hardLinked, .datalessCloud, .permissionLimited, .gitWorktree]).isEmpty,
+              let location = location(item.path, home: home) else { return nil }
+        let prefix = "~/" + location.category.root + "/"
+        let parts = location.path.dropFirst(prefix.count)
+            .split(separator: "/", omittingEmptySubsequences: false)
+        guard let name = parts.last, location.category.allows(String(name)) else { return nil }
+        if location.category == .logs {
+            guard parts.count == 4, parts[0].contains("-"), safeName(String(parts[0])),
+                  parts[1] == "Logs", parts[2] == "Build" else { return nil }
+        } else if parts.count != 1 { return nil }
+        return location
+    }
+
     package static func safeName(_ name: String) -> Bool {
         !name.isEmpty && !name.hasPrefix(".") && !name.contains("/") && !name.contains(":") &&
         name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&

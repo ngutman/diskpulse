@@ -120,10 +120,11 @@ struct ItemInspectorView: View {
     private func actions(_ item: ClassifiedItem) -> some View {
         let actions = provider.actions(for: item, mode: model.source.monitoringMode)
         let path = (item.path as NSString).expandingTildeInPath
+        let pick = CleanupCategory.candidate(item)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 ForEach(actions.filter { $0.isPrimary || $0.kind == .revealInFinder }) { action in
-                    actionButton(action)
+                    actionButton(action, emphasize: pick == nil)
                 }
                 if path.hasPrefix("/") {
                     Button("Copy Path") { copy(path) }.buttonStyle(GlassButton())
@@ -132,19 +133,32 @@ struct ItemInspectorView: View {
                     Button("View coverage") { model.showingCoverage = true }.buttonStyle(GlassButton(primary: true))
                 }
             }
-            HStack(spacing: 7) {
-                ForEach(actions.filter { $0.kind == .copyDiagnosticCommand }) { action in actionButton(action) }
-                if let category = CleanupCategory.allCases.first(where: {
-                    let root = "~/" + $0.root
-                    return item.path == root || item.path.hasPrefix(root + "/")
-                }) {
-                    Button("Clean up…") { model.openCleanup(category) }.buttonStyle(GlassButton())
+            ForEach(actions.filter { $0.kind == .copyDiagnosticCommand }) { action in actionButton(action) }
+            if let pick {
+                let queued = model.cleanupQueue[pick.path] != nil
+                HStack(spacing: 7) {
+                    Button {
+                        Task { feedback = await model.toggleCleanup(item) }
+                    } label: {
+                        Label(queued ? "Remove from cleanup" : "Add to cleanup",
+                              systemImage: queued ? "minus.circle" : "plus.circle")
+                    }
+                    .buttonStyle(GlassButton(primary: !queued))
+                    .disabled(model.addingToCleanup.contains(pick.path))
+                    if queued {
+                        Button("Review…") { model.openCleanup(pick.category) }.buttonStyle(GlassButton(primary: true))
+                    }
                 }
+            } else if let location = CleanupCategory.location(item.path) {
+                Button("Clean up…") { model.openCleanup(location.category) }.buttonStyle(GlassButton())
+            } else if item.cleanup == .manageInApp {
+                Label("App-managed item · Unavailable for cleanup", systemImage: "lock")
+                    .font(.caption).foregroundStyle(t.sub)
             }
         }
     }
 
-    private func actionButton(_ action: ItemAction) -> some View {
+    private func actionButton(_ action: ItemAction, emphasize: Bool = true) -> some View {
         Button(action.title) {
             guard let payload = action.payload else { return }
             switch action.kind {
@@ -156,7 +170,7 @@ struct ItemInspectorView: View {
                 if let url = URL(string: payload) { NSWorkspace.shared.open(url) }
             case .stageForCleanup, .openInTerminal: break
             }
-        }.buttonStyle(GlassButton(primary: action.isPrimary)).disabled(!action.isEnabled).help(action.detail ?? action.title)
+        }.buttonStyle(GlassButton(primary: emphasize && action.isPrimary)).disabled(!action.isEnabled).help(action.detail ?? action.title)
     }
 
     private func copy(_ value: String) {

@@ -32,6 +32,73 @@ import os
         return session
     }
 
+    func testExploreSelectionRequiresUnchangedIdentityAndFreshReview() async throws {
+        let home = try fixture()
+        let keep = try write(home, "Downloads/First.pkg")
+        let swap = try write(home, "Downloads/Second.pkg")
+        let excluded = try write(home, "Downloads/Excluded.pkg")
+        let store = CleanupExecutor(fixtureHome: home.path, exclusions: ["~/Downloads/Excluded.pkg"])
+        let paths = [keep, swap, excluded].map(\.path)
+        let metadata = await FastFileScanner().probeFiles(paths: paths)
+        func item(_ url: URL) throws -> ClassifiedItem {
+            let info = try XCTUnwrap(metadata[url.path])
+            return RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+                path: "/System/Volumes/Data" + url.path, displayName: url.lastPathComponent,
+                allocatedBytes: info.allocatedBytes, logicalBytes: info.logicalBytes,
+                isDirectory: false, modifiedAt: info.modifiedAt))
+        }
+        let first = await store.queue(try item(keep))
+        let second = await store.queue(try item(swap))
+        let skipped = await store.queue(try item(excluded))
+        XCTAssertNil(skipped)
+        let ids = try [XCTUnwrap(first).id, XCTUnwrap(second).id]
+        let early = await store.check(ids[0])
+        XCTAssertNotNil(early)
+        try manager.moveItem(at: swap, to: home.appendingPathComponent("saved"))
+        try write(home, "Downloads/Second.pkg")
+        let session = CleanupSession(store: store, queued: Set(ids))
+        await session.load()
+        XCTAssertEqual(session.selected.map(\.id), [ids[0]])
+        XCTAssertEqual(session.inventory.files.first?.id, ids[0])
+        XCTAssertEqual(session.inventory.files.count, 2)
+        XCTAssertTrue(session.inventory.notices.contains { $0.contains("unselected") })
+        await session.execute(.trash)
+        XCTAssertTrue(manager.fileExists(atPath: keep.path))
+        await session.review()
+        XCTAssertEqual(session.ready.map(\.id), [ids[0]])
+        await session.execute(.trash)
+        XCTAssertEqual(session.succeeded.map(\.id), [ids[0]])
+        XCTAssertEqual(try Data(contentsOf: swap), Data("fixture".utf8))
+        XCTAssertTrue(manager.fileExists(atPath: excluded.path))
+    }
+
+    /// Opt in with CLEANUP_BENCHMARK=1 to time real APFS and image checks on four disposable files.
+    func testFourFileBenchmark() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["CLEANUP_BENCHMARK"] == "1", "Opt-in timing run")
+        let clock = ContinuousClock()
+        for index in 1...7 {
+            for ext in ["pkg", "dmg"] {
+                let home = try fixture()
+                for n in 1...4 { try write(home, "Downloads/Benchmark-\(n).\(ext)") }
+                let session = CleanupSession(store: CleanupExecutor(fixtureHome: home.path))
+                await session.load()
+                for file in session.inventory.files { session.toggle(file.id) }
+                let start = clock.now
+                await session.review()
+                let reviewed = clock.now
+                XCTAssertEqual(session.ready.count, 4, "\(session.issues)")
+                session.confirmDeletion()
+                let confirmed = clock.now
+                await session.execute(.delete)
+                let finished = clock.now
+                XCTAssertEqual(session.succeeded.count, 4, "\(session.issues)")
+                XCTAssertNotNil(session.change)
+                func ms(_ duration: Duration) -> Int { Int(duration / .milliseconds(1)) }
+                print("BENCH \(ext) \(index) review_ms=\(ms(reviewed - start)) delete_ms=\(ms(finished - confirmed))")
+            }
+        }
+    }
+
     func testConfirmedDeletionKeepsUnselectedAndSkipsReplacement() async throws {
         let home = try fixture()
         let first = try write(home, "Downloads/First.pkg")

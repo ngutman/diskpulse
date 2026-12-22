@@ -125,7 +125,11 @@ enum ScanPacing: String, CaseIterable {
         didSet {
             let clean = Self.sanitizeExcludedPaths(excludedPaths)
             if clean != excludedPaths { excludedPaths = clean }
-            if clean != oldValue { cleanup?.updateExclusions(clean) }
+            if clean != oldValue {
+                cleanup?.updateExclusions(clean)
+                draftCleanup?.exclusions.update(clean)
+                cleanupQueue = cleanupQueue.filter { draftCleanup?.exclusions.contains($0.key) != true }
+            }
             UserDefaults.standard.set(clean, forKey: Self.excludedPathsKey)
             syncMonitoringSettings()
         }
@@ -180,13 +184,41 @@ enum ScanPacing: String, CaseIterable {
         terminate()
     }
 
-    func openCleanup(_ category: CleanupCategory = .installers) {
-        guard !terminating, quitAfterDismissal == nil, cleanup == nil else { return }
+    private var draftCleanup: CleanupExecutor?
+    private(set) var cleanupQueue = [String: CleanupFile]()
+    private(set) var addingToCleanup = Set<String>()
+
+    func toggleCleanup(_ item: ClassifiedItem) async -> String? {
+        guard !terminating, quitAfterDismissal == nil, cleanup == nil,
+              let path = CleanupCategory.candidate(item)?.path,
+              addingToCleanup.insert(path).inserted else { return nil }
+        defer { addingToCleanup.remove(path) }
+        if cleanupQueue.removeValue(forKey: path) != nil { return nil }
+        let file: CleanupFile?
         if source is LiveDataSource {
-            cleanup = CleanupSession(store: CleanupExecutor(excludedPaths: excludedPaths), category: category)
+            let executor = draftCleanup ?? CleanupExecutor(excludedPaths: excludedPaths)
+            draftCleanup = executor
+            file = await executor.queue(item)
+            guard draftCleanup === executor, !terminating, !executor.exclusions.contains(path) else { return nil }
         } else {
-            cleanup = CleanupSession(store: CleanupDemo(), category: category)
+            file = CleanupDemo.sample.files.first { $0.path == path }
         }
+        guard let file else { return "File changed or unavailable. Refresh Explore and try again." }
+        cleanupQueue[path] = file
+        return nil
+    }
+
+    func openCleanup(_ category: CleanupCategory? = nil) {
+        guard !terminating, quitAfterDismissal == nil, cleanup == nil, addingToCleanup.isEmpty else { return }
+        let first = CleanupCategory.allCases.first { kind in cleanupQueue.values.contains { $0.category == kind } }
+        let store: any CleanupStore
+        if source is LiveDataSource {
+            store = draftCleanup ?? CleanupExecutor(excludedPaths: excludedPaths)
+        } else { store = CleanupDemo() }
+        cleanup = CleanupSession(store: store, category: category ?? first ?? .installers,
+                                 queued: Set(cleanupQueue.values.map(\.id)))
+        draftCleanup = nil
+        cleanupQueue.removeAll()
     }
 
     var showingCoverage = false
@@ -594,7 +626,10 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
             "User Library", .keepByDefault, change: [.h24: 0.4, .d7: 1.8])
         add("Photos Library", "~/Pictures/Photos Library.photoslibrary", 46.0, .personal, "Photos", "Home folders",
             .archiveOrOffload, change: [.h24: 0.2, .d7: 1.1])
-        add("Movies & media", "~/Movies", 39.9, .personal, "Media", "Home folders", .archiveOrOffload)
+        add("Movies & media", "~/Movies", 28.9, .personal, "Media", "Home folders", .archiveOrOffload)
+        for file in CleanupDemo.sample.files.prefix(2) {
+            add(file.name, file.path, Double(file.bytes) / 1e9, .personal, "Downloads", "Home folders", .archiveOrOffload)
+        }
         add("Linux Dev · Parallels", "~/Parallels/Linux Dev.pvm", 28.0, .containersAndVMs, "Parallels",
             "Home folders", .manageInApp, cap: 64, flags: .sparse, change: [.d7: 0.5])
         add("Backblaze", "/Library/Backblaze.bzpkg", 14.5, .backupsAndSync, "Backblaze", "Shared & Library", .keepByDefault)

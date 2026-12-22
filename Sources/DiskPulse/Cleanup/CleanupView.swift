@@ -40,7 +40,15 @@ struct CleanupView: View {
                 case .working, .checking:
                     VStack(spacing: 14) {
                         ProgressView(value: Double(session.progress), total: Double(max(1, session.total)))
-                        Text(session.stopping ? "Stopping after this file…" : "\(session.progress) checked")
+                        if session.stopping {
+                            Text("Stopping…")
+                        } else if session.step == .checking {
+                            Text("Checked \(session.progress) of \(session.total)")
+                        } else if session.progress == session.total && session.operation?.permanent == true {
+                            Text("Measuring free space…")
+                        } else {
+                            Text("Processed \(session.progress) of \(session.total)")
+                        }
                     }.frame(width: 290)
                 default: ScrollView { details.padding(20) }
                 }

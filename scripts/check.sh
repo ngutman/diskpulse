@@ -141,7 +141,7 @@ rg_must_be_empty "Disallowed network or destructive filesystem API found in Sour
 CLEANUP_EXECUTOR=Sources/DiskPulseCore/Engine/CleanupExecutor.swift
 rg_must_be_empty "Cleanup operations must stay inside CleanupExecutor." \
   -n --glob "!$CLEANUP_EXECUTOR" -e '\b(unlinkat|renameatx_np|renamex_np|removeat)\b' Sources
-rg_must_be_empty "Only the explicit cleanup sheet may create the live executor." \
+rg_must_be_empty "Only AppViewModel may create the live cleanup executor." \
   -n --glob '!Sources/DiskPulse/App/AppViewModel.swift' -e 'CleanupExecutor\s*\(' Sources
 rg_must_be_empty "Unexpected removal target in cleanup executor." \
   -n -P '\bunlinkat\b(?!\(holding\.fd, name, flags\)|\(source\.fd, folder, AT_REMOVEDIR\))' "$CLEANUP_EXECUTOR"
@@ -185,11 +185,11 @@ if [[ "$MODE" == "release" ]]; then
   trap 'rm -rf "$SHOT_DIR"' EXIT
   ./dist/DiskPulse.app/Contents/MacOS/DiskPulse --render-screenshots "$SHOT_DIR"
   SHOT_COUNT="$(find "$SHOT_DIR" -maxdepth 1 -name '*.png' | wc -l | tr -d ' ')"
-  for shot in 09-cleanup-dark 10-cleanup-light 11-cleanup-confirmation; do
+  for shot in 09-cleanup-dark 10-cleanup-light 11-cleanup-confirmation 12-explore-cleanup; do
     [[ -s "$SHOT_DIR/$shot.png" ]] || fail "Missing $shot.png"
   done
-  if (( SHOT_COUNT < 11 )); then
-    fail "Expected at least 11 rendered screenshots, got $SHOT_COUNT."
+  if (( SHOT_COUNT < 12 )); then
+    fail "Expected at least 12 rendered screenshots, got $SHOT_COUNT."
   fi
   echo "    Verified $SHOT_COUNT rendered 2x screenshots."
 else

@@ -10,6 +10,13 @@ private actor MemoryCleanup: CleanupStore {
     var blocked: UUID?
     var failing: UUID?
     private var continuation: CheckedContinuation<Void, Never>?
+    private var waiting = [CheckedContinuation<Void, Never>]()
+    private(set) var checks = 0
+    func resumeChecks() {
+        paused = false
+        for waiter in waiting { waiter.resume() }
+        waiting.removeAll()
+    }
 
     func configure(paused: Bool = false, blocked: UUID? = nil, failing: UUID? = nil) {
         self.paused = paused
@@ -18,7 +25,11 @@ private actor MemoryCleanup: CleanupStore {
     }
 
     func discover() -> CleanupInventory { CleanupDemo.sample }
-    func check(_ id: UUID) -> String? { blocked == id ? "Busy" : nil }
+    func check(_ id: UUID) async -> String? {
+        checks += 1
+        if paused { await withCheckedContinuation { waiting.append($0) } }
+        return blocked == id ? "Busy" : nil
+    }
     func perform(_ action: CleanupAction, id: UUID) async -> String? {
         operations.append((action, id))
         if paused { await withCheckedContinuation { continuation = $0 } }
@@ -183,12 +194,12 @@ private actor MemoryCleanup: CleanupStore {
 
     func testStopAndDoubleSubmission() async {
         let store = MemoryCleanup()
-        await store.configure(paused: true)
         let session = CleanupSession(store: store)
         await session.load()
         for file in session.inventory.files { session.toggle(file.id) }
         await session.review()
         session.confirmDeletion()
+        await store.configure(paused: true)
         let task = Task { await session.execute(.delete) }
         while await store.operations.isEmpty { await Task.yield() }
         session.stop()
@@ -250,6 +261,99 @@ private actor MemoryCleanup: CleanupStore {
         XCTAssertNil(CleanupReading(container: "other", capacity: 1000, free: 500)?.change(since: sample))
         XCTAssertNil(CleanupReading(container: "statfs", capacity: 1000, free: 500))
         XCTAssertEqual(CleanupReading(container: "disk", capacity: 1000, free: 500)?.change(since: sample), 0)
+    }
+
+    func testStoppingParallelReviewDoesNotAuthorizeABatch() async throws {
+        let store = MemoryCleanup()
+        let session = CleanupSession(store: store)
+        await session.load()
+        let files = session.inventory.files
+        for file in files { session.toggle(file.id) }
+        await store.configure(paused: true)
+        let review = Task { await session.review() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await store.checks < 4 && ContinuousClock.now < deadline { await Task.yield() }
+        session.stop()
+        await store.resumeChecks()
+        await review.value
+        let checks = await store.checks
+        XCTAssertEqual(checks, 4)
+        XCTAssertEqual(session.step, .choose)
+        XCTAssertTrue(session.ready.isEmpty)
+        await session.execute(.trash)
+        let operations = await store.operations
+        XCTAssertTrue(operations.isEmpty)
+        await session.review()
+        XCTAssertEqual(session.ready, files)
+    }
+
+    func testExploreOnlyOffersExactCleanupLocations() {
+        let home = "/Users/demo"
+        func candidate(_ path: String, flags: APFSFlags = [], remainder: Bool = false) -> CleanupCategory? {
+            let item = RuleEngine(homeDirectory: home).classify(node: ScannedNode(
+                path: path, displayName: remainder ? "Downloads · other" : "file", allocatedBytes: 4096,
+                logicalBytes: 7, isDirectory: false, flags: flags))
+            return CleanupCategory.candidate(item, home: home)?.category
+        }
+        let file = "~/Downloads/Studio.dmg"
+        XCTAssertEqual(candidate(file), .installers)
+        XCTAssertEqual(candidate(home + "/Downloads/Studio.pkg"), .installers)
+        XCTAssertEqual(candidate("/System/Volumes/Data" + home + "/Downloads/Studio.pkg"), .installers)
+        XCTAssertNil(candidate(file, flags: .datalessCloud))
+        XCTAssertNil(candidate(file, flags: .hardLinked))
+        XCTAssertNil(candidate(file, remainder: true))
+        let log = UUID().uuidString + ".xcactivitylog"
+        let base = "~/Library/Developer/Xcode/DerivedData/"
+        XCTAssertEqual(candidate(base + "Project-abc/Logs/Build/" + log), .logs)
+        XCTAssertEqual(candidate("~/Library/Caches/Homebrew/downloads/" + String(repeating: "a", count: 64)
+            + "--tool.bottle.tar.gz"), .packages)
+        for path in ["/System/Volumes/Data/System/Library/AssetsV2/simulator.asset/Restore/runtime.dmg",
+                     "/Users/alice/Downloads/Studio.dmg", "~/Downloads-old/A.pkg", "~/Downloads/../A.pkg",
+                     "~/Downloads//A.pkg", "~/Downloads/nested/A.pkg", "~/Downloads/notes.txt",
+                     base + "Project-abc/Logs/Test/" + log, base + "Project-abc/Logs/Build/../" + log] {
+            XCTAssertNil(candidate(path), path)
+        }
+    }
+
+    func testExploreQueueIsEditableAndTransfersOnce() async throws {
+        let model = AppViewModel(source: DemoDataSource())
+        let items = model.source.items.filter { CleanupCategory.candidate($0) != nil }
+        XCTAssertEqual(items.count, 2)
+        for item in items {
+            let error = await model.toggleCleanup(item)
+            XCTAssertNil(error)
+        }
+        XCTAssertNil(model.cleanup)
+        XCTAssertEqual(model.cleanupQueue.count, 2)
+        let first = try XCTUnwrap(items.first)
+        _ = await model.toggleCleanup(first)
+        XCTAssertNil(model.cleanupQueue[first.path])
+        model.openCleanup()
+        let session = try XCTUnwrap(model.cleanup)
+        XCTAssertTrue(session.simulated)
+        XCTAssertEqual(session.selected.map(\.path), Array(items.dropFirst()).map(\.path))
+        XCTAssertTrue(session.ready.isEmpty)
+        XCTAssertTrue(model.cleanupQueue.isEmpty)
+        model.cleanup = nil
+        model.openCleanup()
+        XCTAssertTrue(model.cleanup?.selected.isEmpty == true)
+    }
+
+    func testCleanupReadingUsesPhysicalContainerSpace() throws {
+        var plist: [String: Any] = ["Internal": true, "APFSContainerReference": "disk1",
+                                    "APFSContainerSize": 1000, "APFSContainerFree": 120, "FreeSpace": 777]
+        func parse() throws -> CleanupReading? {
+            APFSVolumeCollector.parseCleanupReading(try PropertyListSerialization.data(
+                fromPropertyList: plist, format: .binary, options: 0))
+        }
+        XCTAssertEqual(try parse()?.free, 120)
+        plist["Internal"] = false
+        XCTAssertNil(try parse())
+        plist["Internal"] = true
+        plist["APFSContainerFree"] = 1001
+        XCTAssertNil(try parse())
+        plist["APFSContainerFree"] = nil
+        XCTAssertNil(try parse())
     }
 
     func testDemoCannotConstructLiveCleanup() async throws {

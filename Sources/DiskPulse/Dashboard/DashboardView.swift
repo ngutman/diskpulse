@@ -51,10 +51,12 @@ struct DashboardView: View {
             }.fixedSize()
             Spacer(minLength: 4)
             Button { model.openCleanup() } label: {
-                Label("Clean up", systemImage: "sparkles").font(.system(size: 12, weight: .medium))
+                let count = model.cleanupQueue.count
+                Label(count == 0 ? "Clean up" : "Clean up (\(count))", systemImage: "sparkles")
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(t.accent).padding(.horizontal, 9).padding(.vertical, 6)
                     .panel(t.selected, border: t.accent.opacity(0.22))
-            }.help("Choose local files to remove…")
+            }.disabled(!model.addingToCleanup.isEmpty).help("Choose local files to remove…")
             Choices(options: TimeWindow.toolbarWindows, selection: $model.window, pills: true) { $0.rawValue }
             t.line.frame(width: 1, height: 16)
             Button { Task { await model.source.refreshNow() } } label: {
