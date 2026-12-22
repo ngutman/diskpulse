@@ -2,6 +2,37 @@
 
 DiskPulse is a local-only, read-only-by-default macOS storage monitor and explorer built in native Swift (`SwiftUI` + `AppKit` + `Charts` + `SQLite3` + `FSEvents` + `getattrlistbulk` + `libproc`).
 
+## Monitoring data flow
+
+APFS tells DiskPulse how much space the container uses. File scans help explain where that space went. The coordinator keeps any difference visible, even when shared blocks make the sum of file allocations larger than the container reading.
+
+```mermaid
+flowchart TD
+    events(FSEvents) -->|Changed paths| core[DiskPulseCoordinator]
+    core <-->|Scan requests and results| scan[FastFileScanner]
+    apfs[APFSVolumeCollector] -->|Container and volume usage| core
+    core -->|Publish snapshots| ui[Dashboard and menu bar]
+    core -->|Batch writes| db[(SQLite history and inventory)]
+```
+
+## Scanner
+
+`DiskPulseCoordinator` chooses the scan scope. A full scan builds a fresh index. After an FSEvents batch, the coordinator selects affected paths and updates the existing index. For example, if a file changes directly under `~/Library` and its subfolders are already indexed, DiskPulse can refresh the direct files without walking every subfolder again.
+
+```mermaid
+flowchart TD
+    full(Full scan) --> parallel[Share directories across workers]
+    update(Targeted directory scan) -->|Protected, already indexed| shallow[Read direct files only]
+    update -->|Recursive target| serial[Walk one subtree serially]
+    parallel --> metadata[Collect file metadata]
+    shallow --> metadata
+    serial --> metadata
+    metadata --> links[Reconcile hard links]
+    links --> summary[ScanSummary]
+```
+
+`FastFileScanner` reads directory entries in batches with `getattrlistbulk`. By default it measures files without opening their contents, skips dataless cloud content and stays on the root device. The returned `ScanSummary` includes allocated and logical bytes, placeholder counts and paths where permissions limited coverage.
+
 ## Core Product Guarantees
 - **100% local:** Zero outbound network calls, zero telemetry, zero path uploads.
 - **Read-only monitoring by default.** Only the dedicated, opt-in cleanup sheet can request changes to selected files. Snapshot classifications, alerts, settings, diagnostics and background work grant no authority to remove a file.
