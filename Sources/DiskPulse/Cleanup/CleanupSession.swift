@@ -12,11 +12,15 @@ final class CleanupSession: Identifiable {
     private(set) var inventory = CleanupInventory()
     private(set) var selection = Set<UUID>()
     private(set) var ready = [CleanupFile]()
+    private(set) var pendingTrash = [CleanupFile]()
     private(set) var issues = [UUID: String]()
     private(set) var succeeded = [CleanupFile]()
     private(set) var operation: CleanupAction?
     private(set) var progress = 0
+    private(set) var total = 0
     private(set) var stopping = false
+    private var closing = false
+    private var drainWaiters = [CheckedContinuation<Void, Never>]()
     private(set) var before: CleanupReading?
     private(set) var after: CleanupReading?
     private(set) var measuring = false
@@ -45,7 +49,29 @@ final class CleanupSession: Identifiable {
     func load() async {
         guard step == .loading else { return }
         inventory = await store.discover()
+        filterExcluded()
         step = .choose
+    }
+
+    private func filterExcluded() {
+        inventory.files.removeAll { store.exclusions.contains($0.path) }
+        selection.formIntersection(inventory.files.map(\.id))
+    }
+
+    func updateExclusions(_ paths: [String]) {
+        store.exclusions.update(paths)
+        if step == .working { stop(); return }
+        if step == .finished || step == .loading { return }
+        stop()
+        ready.removeAll()
+        if pendingTrash.isEmpty {
+            filterExcluded()
+            let notice = "Exclusions changed. Review your selection again."
+            if !inventory.notices.contains(notice) { inventory.notices.append(notice) }
+            if step != .checking { step = .choose }
+        } else if step != .checking {
+            step = .finished
+        }
     }
 
     func toggle(_ id: UUID) {
@@ -59,25 +85,43 @@ final class CleanupSession: Identifiable {
     }
 
     func review() async {
-        guard step == .choose, !selection.isEmpty else { return }
-        step = .checking
+        guard !closing, step == .choose, !selection.isEmpty else { return }
         issues.removeAll()
+        await check(selected, fromTrash: false)
+    }
+
+    func recheckTrash() async {
+        guard !closing, step == .finished || step == .trash, !pendingTrash.isEmpty, !measuring else { return }
+        await check(pendingTrash, fromTrash: true)
+    }
+
+    private func check(_ files: [CleanupFile], fromTrash: Bool) async {
+        step = .checking
         ready.removeAll()
         progress = 0
+        total = files.count
         stopping = false
-        for file in selected {
-            if stopping || Task.isCancelled { step = .choose; return }
-            if let message = await store.check(file.id) { issues[file.id] = message }
-            else { ready.append(file) }
+        var checkedIssues = issues
+        for file in files {
+            if stopping || Task.isCancelled { break }
+            let message = await store.check(file.id)
+            checkedIssues[file.id] = message
+            if message == nil { ready.append(file) }
             progress += 1
         }
-        step = stopping ? .choose : .review
+        if stopping || Task.isCancelled {
+            ready.removeAll()
+            step = fromTrash ? .finished : .choose
+            return
+        }
+        issues = checkedIssues
+        step = fromTrash ? (ready.isEmpty ? .finished : .trash) : .review
     }
 
     func back() {
         switch step {
         case .review: step = .choose
-        case .confirming: step = operation == .trash ? .trash : .review
+        case .confirming: step = pendingTrash.isEmpty ? .review : .trash
         default: break
         }
     }
@@ -91,20 +135,35 @@ final class CleanupSession: Identifiable {
         if step == .working || step == .checking { stopping = true }
     }
 
+    func beginShutdown() {
+        closing = true
+        stop()
+    }
+
+    func waitForCompletion() async {
+        guard step == .working else { return }
+        await withCheckedContinuation { drainWaiters.append($0) }
+    }
+
     func execute(_ action: CleanupAction) async {
-        guard !ready.isEmpty else { return }
+        guard !closing, !ready.isEmpty else { return }
         switch (step, action) {
         case (.review, .trash), (.trash, .restore): break
         case (.confirming, .delete) where operation == nil: break
-        case (.confirming, .deleteFromTrash) where operation == .trash: break
+        case (.confirming, .deleteFromTrash) where !pendingTrash.isEmpty: break
         default: return
         }
         // Consume consent before suspending. A second click cannot enter this batch.
         step = .working
+        defer {
+            for waiter in drainWaiters { waiter.resume() }
+            drainWaiters.removeAll()
+        }
         operation = action
         let batch = ready
         succeeded.removeAll()
         progress = 0
+        total = batch.count
         stopping = false
         if action.permanent { before = await store.reading() }
         for file in batch {
@@ -113,7 +172,13 @@ final class CleanupSession: Identifiable {
             else { succeeded.append(file) }
             progress += 1
         }
-        ready = action == .trash ? succeeded : []
+        if action == .trash {
+            pendingTrash = succeeded
+        } else if action.fromTrash {
+            let completed = Set(succeeded.map(\.id))
+            pendingTrash.removeAll { completed.contains($0.id) }
+        }
+        ready = action == .trash && !stopping ? succeeded : []
         if action.permanent { after = await store.reading() }
         step = ready.isEmpty ? .finished : .trash
     }
@@ -128,12 +193,14 @@ final class CleanupSession: Identifiable {
 
 /// No live executor is constructed in demo or screenshot mode.
 actor CleanupDemo: CleanupStore {
+    nonisolated let exclusions = CleanupExclusions()
+    private static func daysAgo(_ days: TimeInterval) -> Date { .now.addingTimeInterval(-days * 86_400) }
     static let sample = CleanupInventory(files: [
-        .init(category: .installers, path: "~/Downloads/Studio-4.1.dmg", bytes: 6_800_000_000, modified: .now.addingTimeInterval(-185 * 86400)),
-        .init(category: .installers, path: "~/Downloads/Editor-2.0.dmg", bytes: 4_200_000_000, modified: .now.addingTimeInterval(-146 * 86400)),
-        .init(category: .installers, path: "~/Downloads/AudioTools-3.2.pkg", bytes: 1_900_000_000, modified: .now.addingTimeInterval(-90 * 86400)),
-        .init(category: .packages, path: "~/Library/Caches/Homebrew/downloads/demo--llvm.bottle.tar.gz", bytes: 2_100_000_000, modified: .now.addingTimeInterval(-120 * 86400)),
-        .init(category: .logs, path: "~/Library/Developer/Xcode/DerivedData/Studio-demo/Logs/Build/demo.xcactivitylog", bytes: 800_000_000, modified: .now.addingTimeInterval(-60 * 86400))
+        .init(category: .installers, path: "~/Downloads/Studio-4.1.dmg", bytes: 6_800_000_000, modified: daysAgo(185)),
+        .init(category: .installers, path: "~/Downloads/Editor-2.0.dmg", bytes: 4_200_000_000, modified: daysAgo(146)),
+        .init(category: .installers, path: "~/Downloads/AudioTools-3.2.pkg", bytes: 1_900_000_000, modified: daysAgo(90)),
+        .init(category: .packages, path: "~/Library/Caches/Homebrew/downloads/demo--llvm.bottle.tar.gz", bytes: 2_100_000_000, modified: daysAgo(120)),
+        .init(category: .logs, path: "~/Library/Developer/Xcode/DerivedData/Studio-demo/Logs/Build/demo.xcactivitylog", bytes: 800_000_000, modified: daysAgo(60))
     ])
     private var free: Int64 = 320_000_000_000
     func discover() -> CleanupInventory { Self.sample }

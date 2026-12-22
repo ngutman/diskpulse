@@ -69,8 +69,10 @@ struct DiskPulseApp: App {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let live = model.source as? LiveDataSource else { return .terminateNow }
-        // AppKit can exit immediately after willTerminate. Let the actor close its watcher first.
+        // Stop accepting cleanup work before yielding to queued button actions.
+        model.beginTermination()
         Task {
+            await model.cleanup?.waitForCompletion()
             await live.stop()
             sender.reply(toApplicationShouldTerminate: true)
         }

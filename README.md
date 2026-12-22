@@ -87,6 +87,7 @@
 Click **Clean up** on the dashboard. Monitoring stays read-only. Cleanup lists individual local disk images and flat installer packages directly in Downloads, Homebrew bottle downloads and Xcode build activity logs. No files are preselected. Check the full paths in **Review cleanup** before continuing.
 
 - **Move to Trash** keeps the files on disk. Use **Put back** in the same session to restore them, or delete only this batch permanently. Closing the sheet ends in-app recovery. DiskPulse never empties your entire Trash.
+- If you stop a batch or a file cannot be restored or deleted from Trash, use **Review remaining…** before closing. DiskPulse rechecks unresolved files and requires a new confirmation for permanent deletion.
 - **Delete permanently** bypasses Trash when used directly. This requires a separate confirmation and cannot be undone. The results show net free-space change across the APFS container. Snapshots, shared blocks and other disk activity can affect the reading.
 - If macOS denies access to a folder or Trash, the operation can fail. DiskPulse never switches from a failed move to permanent deletion. Files in use, changed targets, links and cloud placeholders are excluded or skipped.
 

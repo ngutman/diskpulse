@@ -124,10 +124,8 @@ enum ScanPacing: String, CaseIterable {
     var excludedPaths: [String] {
         didSet {
             let clean = Self.sanitizeExcludedPaths(excludedPaths)
-            if clean != excludedPaths {
-                excludedPaths = clean
-                return
-            }
+            if clean != excludedPaths { excludedPaths = clean }
+            if clean != oldValue { cleanup?.updateExclusions(clean) }
             UserDefaults.standard.set(clean, forKey: Self.excludedPathsKey)
             syncMonitoringSettings()
         }
@@ -147,10 +145,24 @@ enum ScanPacing: String, CaseIterable {
     var query = ""
     var selectedMover: String?
     var selectedGroup: String?
-    var cleanup: CleanupSession?
+    private var terminating = false
+    private var activeCleanup: CleanupSession?
+    var cleanup: CleanupSession? {
+        get { activeCleanup }
+        set {
+            guard activeCleanup?.busy != true, !terminating else { return }
+            if activeCleanup !== newValue { activeCleanup?.beginShutdown() }
+            activeCleanup = newValue
+        }
+    }
+
+    func beginTermination() {
+        terminating = true
+        cleanup?.beginShutdown()
+    }
 
     func openCleanup(_ category: CleanupCategory = .installers) {
-        guard cleanup == nil else { return }
+        guard !terminating, cleanup == nil else { return }
         if source is LiveDataSource {
             cleanup = CleanupSession(store: CleanupExecutor(excludedPaths: excludedPaths), category: category)
         } else {

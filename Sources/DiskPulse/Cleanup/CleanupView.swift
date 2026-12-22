@@ -7,7 +7,7 @@ struct CleanupView: View {
     @Environment(\.tahoe) private var t
     @State private var acknowledged = false
     private let size = ByteFormatting.decimalString
-    private var trash: Bool { session.operation == .trash }
+    private var trash: Bool { !session.pendingTrash.isEmpty }
     private var title: String {
         switch session.step {
         case .loading, .choose: "Space cleanup"
@@ -15,7 +15,7 @@ struct CleanupView: View {
         case .review: "Review cleanup"
         case .confirming: "Permanently delete \(count(session.ready))?"
         case .working: "Cleanup in progress"
-        case .trash: "Moved to Trash"
+        case .trash: "Files in Trash"
         case .finished: "Cleanup results"
         }
     }
@@ -39,8 +39,7 @@ struct CleanupView: View {
                 case .choose: picker
                 case .working, .checking:
                     VStack(spacing: 14) {
-                        ProgressView(value: Double(session.progress),
-                            total: Double(max(1, session.step == .checking ? session.selection.count : session.ready.count)))
+                        ProgressView(value: Double(session.progress), total: Double(max(1, session.total)))
                         Text(session.stopping ? "Stopping after this file…" : "\(session.progress) checked")
                     }.frame(width: 290)
                 default: ScrollView { details.padding(20) }
@@ -155,7 +154,13 @@ struct CleanupView: View {
                     "These files will be deleted immediately, bypassing Trash. Check every path before continuing.", warning: true)
             case .trash:
                 guidance("No space freed by moving to Trash", "Put these files back now or permanently delete just this batch. Closing leaves them in Trash and ends in-app recovery. Original paths are shown below.")
+                if session.ready.count < session.pendingTrash.count {
+                    Button("Recheck all remaining files") { Task { await session.recheckTrash() } }
+                }
             case .finished:
+                if !session.pendingTrash.isEmpty {
+                    guidance("Check remaining files in Trash", "Review \(count(session.pendingTrash)) again to verify which can be restored or deleted. Paths below are original locations. Closing ends in-app recovery.")
+                }
                 if session.operation?.permanent == true {
                     if let change = session.change, let before = session.before, let after = session.after {
                         Text(change == 0 ? "No change in free space" : "\(size(abs(change))) \(change > 0 ? "more" : "less") free")
@@ -180,7 +185,10 @@ struct CleanupView: View {
                 }
             }
             if session.step == .finished {
-                ForEach(session.succeeded) { entry($0, session.operation == .restore ? "Restored" : "Permanently deleted") }
+                ForEach(session.pendingTrash.filter { session.issues[$0.id] == nil }) { entry($0, "Moved to Trash · Review again") }
+                if session.operation != .trash {
+                    ForEach(session.succeeded) { entry($0, session.operation == .restore ? "Restored" : "Permanently deleted") }
+                }
             } else {
                 ForEach(session.ready) { entry($0, trash ? "In Trash" : "Ready to remove") }
             }
@@ -221,7 +229,12 @@ struct CleanupView: View {
             Button("Delete \(count(files)) permanently", role: .destructive) {
                 Task { await session.execute(trash ? .deleteFromTrash : .delete) }
             }.buttonStyle(.borderedProminent).tint(.red).disabled(!acknowledged)
-        case .finished: Button("Done") { dismiss() }.buttonStyle(GlassButton(primary: true))
+        case .finished:
+            if !session.pendingTrash.isEmpty {
+                Button("Review remaining…") { Task { await session.recheckTrash() } }
+                    .buttonStyle(GlassButton()).disabled(session.measuring)
+            }
+            Button("Done") { dismiss() }.buttonStyle(GlassButton(primary: true))
         }
     }
 }

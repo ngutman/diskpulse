@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 package enum CleanupCategory: String, CaseIterable, Sendable {
     case installers = "Downloaded installers"
@@ -72,7 +73,43 @@ package enum CleanupAction: Sendable {
     package var permanent: Bool { self == .delete || self == .deleteFromTrash }
 }
 
+/// Settings changes and the final filesystem call share a lock. No work can
+/// start under an old exclusion list while the executor is suspended.
+package final class CleanupExclusions: Sendable {
+    private let home: String
+    private let paths = OSAllocatedUnfairLock(initialState: [String]())
+
+    package init(home: String = NSHomeDirectory(), paths: [String] = []) {
+        self.home = home
+        update(paths)
+    }
+
+    private func expanded(_ path: String) -> String {
+        (path.hasPrefix("~/") ? home + path.dropFirst() : path).lowercased()
+    }
+
+    package func update(_ values: [String]) {
+        let normalized = values.map(expanded)
+        paths.withLock { $0 = normalized }
+    }
+
+    package func contains(_ path: String) -> Bool {
+        allowing([path]) { true } == nil
+    }
+
+    func allowing<T>(_ targets: [String], _ perform: () throws -> T) rethrows -> T? {
+        let full = targets.map(expanded)
+        return try paths.withLockUnchecked { excluded in
+            for path in full where excluded.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
+                return nil
+            }
+            return try perform()
+        }
+    }
+}
+
 package protocol CleanupStore: Actor {
+    nonisolated var exclusions: CleanupExclusions { get }
     func discover() -> CleanupInventory
     /// Records an approved identity only for the current review. Returns the reason when blocked.
     func check(_ id: UUID) async -> String?

@@ -74,6 +74,12 @@ package actor CleanupExecutor: CleanupStore {
 
         deinit { close(fd) }
 
+        var currentPath: String? {
+            var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            guard fcntl(fd, F_GETPATH, &buffer) == 0 else { return nil }
+            return buffer.withUnsafeBufferPointer { $0.baseAddress.flatMap { String(validatingCString: $0) } }
+        }
+
         var stillAtPath: Bool {
             var s = stat()
             return fstatat(AT_FDCWD, path, &s, AT_SYMLINK_NOFOLLOW_ANY) == 0 &&
@@ -116,36 +122,33 @@ package actor CleanupExecutor: CleanupStore {
         let originalParent: ino_t
         var stamp: Fingerprint
         var trashParent: ino_t?
+        var recoveryIssue: String?
     }
 
     private let home: String
-    private let exclusions: [String]
+    package nonisolated let exclusions: CleanupExclusions
     private var records = [UUID: Record]()
     private var reviewed = Set<UUID>()
     private let collector = APFSVolumeCollector()
 
     package init(excludedPaths: [String]) {
         home = NSHomeDirectory()
-        exclusions = excludedPaths
+        exclusions = CleanupExclusions(home: home, paths: excludedPaths)
     }
 
     #if DEBUG
     private var beforeClaim: (@Sendable () throws -> Void)?
+    private var afterMove: (@Sendable () -> Void)?
+    func setAfterMove(_ hook: @escaping @Sendable () -> Void) { afterMove = hook }
+    private var beforeUnlink: (@Sendable () -> Void)?
+    func setBeforeUnlink(_ hook: @escaping @Sendable () -> Void) { beforeUnlink = hook }
     /// Isolated fixtures use the same descriptor operations, including their own .Trash.
     init(fixtureHome: String, exclusions: [String] = [], beforeClaim: (@Sendable () throws -> Void)? = nil) {
         self.beforeClaim = beforeClaim
         home = fixtureHome
-        self.exclusions = exclusions
+        self.exclusions = CleanupExclusions(home: home, paths: exclusions)
     }
     #endif
-
-    private func excluded(_ path: String) -> Bool {
-        let full = path.lowercased()
-        return exclusions.contains {
-            let p = ($0.hasPrefix("~/") ? home + $0.dropFirst() : $0).lowercased()
-            return full == p || full.hasPrefix(p + "/")
-        }
-    }
 
     package func discover() -> CleanupInventory {
         records.removeAll()
@@ -158,7 +161,7 @@ package actor CleanupExecutor: CleanupStore {
         var remaining = 12_000
         for category in CleanupCategory.allCases {
             let path = home + "/" + category.root
-            guard !excluded(path) else {
+            guard !exclusions.contains(path) else {
                 result.notices.append(category.rawValue + " excluded in Settings.")
                 continue
             }
@@ -170,7 +173,7 @@ package actor CleanupExecutor: CleanupStore {
                     if names.count > 200 { result.notices.append("Showing up to 200 Xcode projects.") }
                     folders = names.prefix(200).filter { $0.contains("-") }.map { path + "/" + $0 + "/Logs/Build" }
                 }
-                for folder in folders where !excluded(folder) {
+                for folder in folders where !exclusions.contains(folder) {
                     guard remaining > 0, !Task.isCancelled else { break }
                     let parent: Directory
                     do { parent = try Directory(folder, device: root.device) }
@@ -178,7 +181,7 @@ package actor CleanupExecutor: CleanupStore {
                     let names = try parent.names(limit: remaining)
                     for name in names.prefix(remaining) where category.allows(name) {
                         let full = folder + "/" + name
-                        guard !excluded(full), let stamp = try? parent.file(name) else { continue }
+                        guard !exclusions.contains(full), let stamp = try? parent.file(name) else { continue }
                         let file = CleanupFile(category: category, path: "~" + full.dropFirst(home.count),
                             bytes: stamp.blocks * 512, modified: Date(timeIntervalSince1970: Double(stamp.modified)))
                         records[file.id] = Record(file: file, originalFolder: folder, originalParent: parent.inode, stamp: stamp)
@@ -196,11 +199,14 @@ package actor CleanupExecutor: CleanupStore {
     }
 
     private func validate(_ record: Record) async throws -> Directory {
+        if let issue = record.recoveryIssue { throw Blocked(issue) }
         let stamp = record.stamp
         let name = record.file.name
         let path = record.trashParent == nil ? record.originalFolder : home + "/.Trash"
         let full = path + "/" + name
-        guard !excluded(full) else { throw Blocked("Excluded in Settings.") }
+        guard !exclusions.contains(record.file.path), !exclusions.contains(full) else {
+            throw Blocked("Excluded in Settings.")
+        }
         if name.lowercased().hasSuffix(".dmg") {
             guard let paths = await APFSVolumeCollector.attachedDiskImages() else {
                 throw Blocked("Couldn’t verify mounted disk images.")
@@ -214,16 +220,20 @@ package actor CleanupExecutor: CleanupStore {
         }
         let dir = try Directory(path, device: stamp.device, inode: record.trashParent ?? record.originalParent)
         guard try dir.file(name) == stamp else { throw Blocked("File changed since selection.") }
-        var pid: pid_t = 0
-        guard proc_listpidspath(UInt32(PROC_ALL_PIDS), 0, full, UInt32(PROC_LISTPIDSPATH_EXCLUDE_EVTONLY),
-                                &pid, Int32(MemoryLayout<pid_t>.size)) == 0 else {
-            throw Blocked("File in use or activity could not be checked.")
-        }
+        try ensureIdle(full)
         return dir
     }
 
+    private func ensureIdle(_ path: String) throws {
+        var pid: pid_t = 0
+        guard proc_listpidspath(UInt32(PROC_ALL_PIDS), 0, path, UInt32(PROC_LISTPIDSPATH_EXCLUDE_EVTONLY),
+                                &pid, Int32(MemoryLayout<pid_t>.size)) == 0 else {
+            throw Blocked("File in use or activity could not be checked.")
+        }
+    }
+
     package func check(_ id: UUID) async -> String? {
-        guard let record = records[id], record.trashParent == nil else { return "Selection expired." }
+        guard let record = records[id] else { return "Selection expired." }
         reviewed.remove(id)
         do {
             _ = try await validate(record)
@@ -246,12 +256,24 @@ package actor CleanupExecutor: CleanupStore {
             var s = stat()
             guard fstat(pin, &s) == 0, try Fingerprint(s) == record.stamp else { throw Blocked("File changed.") }
             if action.permanent {
-                try permanentlyRemove(record, from: source)
+                try commit(record, from: source, operation: .remove)
             } else {
-                guard !excluded(home + "/.Trash/" + name) else { throw Blocked("Trash excluded in Settings.") }
+                guard !exclusions.contains(home + "/.Trash/" + name) else { throw Blocked("Trash excluded in Settings.") }
                 let destination = try Directory(action == .trash ? home + "/.Trash" : record.originalFolder,
                     device: record.stamp.device, inode: action == .restore ? record.originalParent : nil)
-                record.stamp = try move(record, from: source, to: destination, as: name)
+                try commit(record, from: source, operation: .move(destination))
+                #if DEBUG
+                afterMove?()
+                #endif
+                // A public path can already contain somebody else's file. Never move it back.
+                guard destination.stillAtPath, let moved = try? destination.file(name),
+                      record.stamp.matchesMove(moved) else {
+                    let folder = destination.currentPath ?? destination.path
+                    let issue = "Destination changed after the move. Check \(folder)/\(name)."
+                    records[id]?.recoveryIssue = issue
+                    throw Blocked(issue)
+                }
+                record.stamp = moved
                 if action == .trash {
                     record.trashParent = destination.inode
                     records[id] = record
@@ -266,48 +288,87 @@ package actor CleanupExecutor: CleanupStore {
         } catch { return (error as? Blocked)?.reason ?? "Operation failed." }
     }
 
-    private func move(_ record: Record, from source: Directory, to destination: Directory,
-                      as target: String) throws -> Fingerprint {
+    private enum Operation {
+        case move(Directory)
+        case remove
+    }
+
+    // Only a private claim can be rolled back. Verify it before publishing to
+    // Downloads or Trash, or permanently removing the selected file.
+    private func commit(_ record: Record, from source: Directory, operation: Operation) throws {
         let name = record.file.name
-        guard try source.file(name) == record.stamp else { throw Blocked("File changed.") }
-        #if DEBUG
-        try beforeClaim?()
-        #endif
-        guard renameatx_np(source.fd, name, destination.fd, target, UInt32(RENAME_EXCL)) == 0 else {
-            throw Blocked(errno == EEXIST ? "Destination already exists. Nothing overwritten." : "Move denied or unavailable.")
+        var paths = [record.file.path, source.path + "/" + name]
+        if case .move(let destination) = operation {
+            paths.append(destination.path + "/" + name)
+            var existing = stat()
+            guard fstatat(destination.fd, name, &existing, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else {
+                throw Blocked("Destination exists or cannot be checked. Nothing overwritten.")
+            }
         }
-        if source.stillAtPath, destination.stillAtPath,
-           let moved = try? destination.file(target), record.stamp.matchesMove(moved) { return moved }
-        // A replacement raced the move. Never delete it or overwrite a new entry during rollback.
-        try rollBack(source, name, destination, target)
-        throw Blocked("File changed during the move. Returned to its original folder.")
-    }
-
-    private func rollBack(_ source: Directory, _ name: String, _ destination: Directory, _ target: String) throws {
-        guard renameatx_np(destination.fd, target, source.fd, name, UInt32(RENAME_EXCL)) == 0 else {
-            throw Blocked("Couldn’t put back the file. Check \(destination.path)/\(target).")
-        }
-    }
-
-    private func permanentlyRemove(_ record: Record, from source: Directory) throws {
-        // Never delete by the original path. Claim the entry in a private, same-volume directory,
-        // then verify the captured object against the pinned identity before committing.
         let folder = ".diskpulse-" + UUID().uuidString
         guard mkdirat(source.fd, folder, 0o700) == 0 else { throw Blocked("Can’t create a private working folder.") }
         defer { _ = unlinkat(source.fd, folder, AT_REMOVEDIR) }
         let holding = try Directory(folder, device: source.device, relativeTo: source)
-        let name = record.file.name
-        let captured = try move(record, from: source, to: holding, as: name)
-        // On newer SDKs also ask the kernel to reject a file opened after the process check.
-        var flags: Int32 = 0
-        #if compiler(>=6.4)
-        if #available(macOS 27, *) { flags = AT_NODELETEBUSY }
+        guard try source.file(name) == record.stamp else { throw Blocked("File changed.") }
+        #if DEBUG
+        try beforeClaim?()
         #endif
-        guard let final = try? holding.file(name), final == captured,
-              unlinkat(holding.fd, name, flags) == 0 else {
-            try rollBack(source, name, holding, name)
-            throw Blocked("Deletion failed. File returned to its original folder.")
+        let claimed = exclusions.allowing(paths) {
+            source.stillAtPath && holding.stillAtPath &&
+                renameatx_np(source.fd, name, holding.fd, name, UInt32(RENAME_EXCL)) == 0
         }
+        guard claimed == true else {
+            throw Blocked(claimed == nil ? "Excluded in Settings." : "Couldn’t secure the selected file.")
+        }
+        do {
+            guard let captured = try? holding.file(name), record.stamp.matchesMove(captured) else {
+                throw Blocked("File changed during the move.")
+            }
+            #if DEBUG
+            if case .remove = operation { beforeUnlink?() }
+            #endif
+            // Older kernels lack AT_NODELETEBUSY. Recheck after the public path is gone.
+            try ensureIdle(holding.path + "/" + name)
+            let committed: Void? = try exclusions.allowing(paths) {
+                guard source.stillAtPath, holding.stillAtPath, (try? holding.file(name)) == captured else {
+                    throw Blocked("File or folder changed during the move.")
+                }
+                switch operation {
+                case .move(let destination):
+                    guard destination.stillAtPath else { throw Blocked("Destination folder changed.") }
+                    guard renameatx_np(holding.fd, name, destination.fd, name, UInt32(RENAME_EXCL)) == 0 else {
+                        throw Blocked(errno == EEXIST ? "Destination already exists. Nothing overwritten." : "Move denied or unavailable.")
+                    }
+                case .remove:
+                    var flags: Int32 = 0
+                    #if compiler(>=6.4)
+                    if #available(macOS 27, *) { flags = AT_NODELETEBUSY }
+                    #endif
+                    guard unlinkat(holding.fd, name, flags) == 0 else { throw Blocked("Deletion failed.") }
+                }
+            }
+            guard committed != nil else { throw Blocked("Excluded in Settings.") }
+        } catch {
+            throw rollBack(record, source, holding, reason: (error as? Blocked)?.reason ?? "Operation failed.")
+        }
+    }
+
+    private func rollBack(_ record: Record, _ source: Directory, _ holding: Directory, reason: String) -> Blocked {
+        let name = record.file.name
+        guard renameatx_np(holding.fd, name, source.fd, name, UInt32(RENAME_EXCL)) == 0 else {
+            let location = holding.currentPath.map { "\($0)/\(name)" } ??
+                "the relocated folder \((holding.path as NSString).lastPathComponent) for \(name)"
+            let issue = "Couldn’t put back the file. Check \(location)."
+            records[record.file.id]?.recoveryIssue = issue
+            return Blocked(issue)
+        }
+        guard source.stillAtPath, let restored = try? source.file(name), record.stamp.matchesMove(restored) else {
+            return Blocked(reason + " The entry was moved back, but its identity or location changed.")
+        }
+        // Only adopt the new ctime of the same object after a verified rollback.
+        records[record.file.id]?.stamp = restored
+        let location = record.trashParent == nil ? "its original folder" : "Trash"
+        return Blocked(reason + " File returned to \(location).")
     }
 
     package func reading() async -> CleanupReading? {

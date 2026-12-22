@@ -99,7 +99,106 @@ import os
         try write(home, ".Trash/File.pkg", "another")
         await last.execute(.deleteFromTrash)
         XCTAssertTrue(last.succeeded.isEmpty)
+        await last.recheckTrash()
+        XCTAssertEqual(last.step, .finished)
+        XCTAssertTrue(last.ready.isEmpty)
         XCTAssertEqual(try Data(contentsOf: trash), Data("another".utf8))
+    }
+
+    func testRetryOnlyUnresolvedTrashAfterCollision() async throws {
+        let home = try fixture()
+        let original = try write(home, "Downloads/Retry.pkg")
+        try write(home, "Downloads/Restored.pkg")
+        let session = await prepare(home)
+        await session.execute(.trash)
+        try write(home, "Downloads/Retry.pkg", "collision")
+        await session.execute(.restore)
+        XCTAssertEqual(session.succeeded.map(\.name), ["Restored.pkg"])
+        XCTAssertEqual(session.pendingTrash.map(\.name), ["Retry.pkg"])
+        try manager.moveItem(at: original, to: home.appendingPathComponent("saved"))
+        await session.recheckTrash()
+        XCTAssertEqual(session.ready.map(\.name), ["Retry.pkg"])
+        await session.execute(.restore)
+        XCTAssertTrue(session.pendingTrash.isEmpty)
+        XCTAssertTrue(session.issues.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: original), Data("fixture".utf8))
+    }
+
+    func testSettingsRevokeOpenConfirmation() async throws {
+        let home = try fixture()
+        let target = try write(home, "Downloads/File.pkg")
+        let model = AppViewModel(source: DemoDataSource())
+        let defaults = UserDefaults.standard
+        let old = defaults.object(forKey: AppViewModel.excludedPathsKey)
+        defer { defaults.set(old, forKey: AppViewModel.excludedPathsKey) }
+        model.excludedPaths = []
+        let session = await prepare(home)
+        model.cleanup = session
+        session.confirmDeletion()
+        XCTAssertTrue(model.addExcludedPath("~/Downloads"))
+        XCTAssertEqual(session.step, .choose)
+        XCTAssertTrue(session.selection.isEmpty)
+        await session.execute(.delete)
+        XCTAssertTrue(manager.fileExists(atPath: target.path))
+    }
+
+    func testExclusionAfterClaimRollsBackAndRequiresFreshConsent() async throws {
+        let home = try fixture()
+        let original = try write(home, "Downloads/File.pkg")
+        let trash = home.appendingPathComponent(".Trash/File.pkg")
+        let store = CleanupExecutor(fixtureHome: home.path)
+        let session = CleanupSession(store: store)
+        await session.load()
+        session.toggle(try XCTUnwrap(session.inventory.files.first?.id))
+        await session.review()
+        await session.execute(.trash)
+        session.confirmDeletion()
+        session.updateExclusions(["~/.Trash"])
+        await session.execute(.deleteFromTrash)
+        await session.recheckTrash()
+        XCTAssertTrue(session.ready.isEmpty)
+        session.updateExclusions([])
+        await session.recheckTrash()
+        session.confirmDeletion()
+        let exclusions = store.exclusions
+        await store.setBeforeUnlink { exclusions.update([original.path]) }
+        await session.execute(.deleteFromTrash)
+        XCTAssertTrue(session.issues.values.first?.contains("returned to Trash") == true)
+        XCTAssertFalse(manager.fileExists(atPath: original.path))
+        XCTAssertEqual(try Data(contentsOf: trash), Data("fixture".utf8))
+        await session.recheckTrash()
+        XCTAssertTrue(session.ready.isEmpty)
+        session.updateExclusions([])
+        await session.recheckTrash()
+        XCTAssertEqual(session.ready.map(\.name), ["File.pkg"])
+        await session.execute(.deleteFromTrash)
+        XCTAssertTrue(manager.fileExists(atPath: trash.path))
+        await session.execute(.restore)
+        XCTAssertEqual(try Data(contentsOf: original), Data("fixture".utf8))
+    }
+
+    func testBusyTrashRollbackIdentifiesTrash() async throws {
+        let home = try fixture()
+        try write(home, "Downloads/File.pkg")
+        let trash = home.appendingPathComponent(".Trash/File.pkg")
+        let handle = OSAllocatedUnfairLock<FileHandle?>(initialState: nil)
+        let store = CleanupExecutor(fixtureHome: home.path) {
+            if FileManager.default.fileExists(atPath: trash.path) {
+                try handle.withLock { $0 = try FileHandle(forReadingFrom: trash) }
+            }
+        }
+        let list = await store.discover()
+        let id = try XCTUnwrap(list.files.first?.id)
+        let review = await store.check(id)
+        XCTAssertNil(review)
+        let move = await store.perform(.trash, id: id)
+        XCTAssertNil(move)
+        let issue = await store.perform(.deleteFromTrash, id: id)
+        try handle.withLock { try $0?.close() }
+        XCTAssertTrue(issue?.contains("returned to Trash") == true, "\(issue ?? "missing error")")
+        XCTAssertTrue(manager.fileExists(atPath: trash.path))
+        let retry = await store.check(id)
+        XCTAssertNil(retry)
     }
 
     func testReplacementBetweenFinalCheckAndMoveIsReturnedIntact() async throws {
@@ -117,6 +216,51 @@ import os
         let error = await store.perform(.delete, id: id)
         XCTAssertTrue(error?.contains("changed during the move") == true, "\(error ?? "missing error")")
         XCTAssertEqual(try Data(contentsOf: target), Data("substitute".utf8))
+        XCTAssertEqual(try Data(contentsOf: saved), Data("fixture".utf8))
+    }
+
+    func testPutBackDoesNotTrashANewDownloadAfterTheMove() async throws {
+        let home = try fixture()
+        let original = try write(home, "Downloads/Original.pkg")
+        let saved = home.appendingPathComponent("saved")
+        let trash = home.appendingPathComponent(".Trash/Original.pkg")
+        let store = CleanupExecutor(fixtureHome: home.path)
+        let list = await store.discover()
+        let id = try XCTUnwrap(list.files.first?.id)
+        let check = await store.check(id)
+        XCTAssertNil(check)
+        let move = await store.perform(.trash, id: id)
+        XCTAssertNil(move)
+        await store.setAfterMove {
+            try? FileManager.default.moveItem(at: original, to: saved)
+            try? Data("new download".utf8).write(to: original, options: .withoutOverwriting)
+        }
+        let issue = await store.perform(.restore, id: id)
+        XCTAssertNotNil(issue)
+        XCTAssertEqual(try Data(contentsOf: saved), Data("fixture".utf8))
+        XCTAssertEqual(try Data(contentsOf: original), Data("new download".utf8))
+        XCTAssertFalse(manager.fileExists(atPath: trash.path))
+    }
+
+    func testReviewPreservesRelocatedPutBackPath() async throws {
+        let home = try fixture()
+        try write(home, "Downloads/File.pkg")
+        let downloads = home.appendingPathComponent("Downloads")
+        let relocated = home.appendingPathComponent("saved")
+        let store = CleanupExecutor(fixtureHome: home.path)
+        let session = CleanupSession(store: store)
+        await session.load()
+        session.toggle(try XCTUnwrap(session.inventory.files.first?.id))
+        await session.review()
+        await session.execute(.trash)
+        await store.setAfterMove { try? FileManager.default.moveItem(at: downloads, to: relocated) }
+        await session.execute(.restore)
+        let saved = relocated.appendingPathComponent("File.pkg")
+        let issue = try XCTUnwrap(session.issues.values.first)
+        XCTAssertTrue(issue.contains(saved.path))
+        await session.recheckTrash()
+        XCTAssertEqual(session.issues.values.first, issue)
+        XCTAssertTrue(session.ready.isEmpty)
         XCTAssertEqual(try Data(contentsOf: saved), Data("fixture".utf8))
     }
 
@@ -141,9 +285,54 @@ import os
         XCTAssertEqual(try manager.contentsOfDirectory(atPath: saved.path), ["Original.pkg"])
     }
 
-    #if compiler(>=6.4)
-    func testKernelRefusesDeletionIfOpenedAfterActivityCheck() async throws {
-        guard #available(macOS 27, *) else { throw XCTSkip("Requires kernel busy-file protection") }
+    func testParentMovedAfterClaimPreventsPermanentRemoval() async throws {
+        let home = try fixture()
+        try write(home, "Downloads/Original.pkg")
+        let source = home.appendingPathComponent("Downloads")
+        let saved = home.appendingPathComponent("saved")
+        let store = CleanupExecutor(fixtureHome: home.path)
+        await store.setBeforeUnlink { try? FileManager.default.moveItem(at: source, to: saved) }
+        let list = await store.discover()
+        let id = try XCTUnwrap(list.files.first?.id)
+        let check = await store.check(id)
+        XCTAssertNil(check)
+        let issue = await store.perform(.delete, id: id)
+        XCTAssertNotNil(issue)
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: saved.path), ["Original.pkg"])
+        XCTAssertEqual(try Data(contentsOf: saved.appendingPathComponent("Original.pkg")), Data("fixture".utf8))
+    }
+
+    func testRollbackCollisionKeepsBothFilesAndRecoveryPath() async throws {
+        let home = try fixture()
+        try write(home, "Downloads/Original.pkg")
+        let trash = home.appendingPathComponent(".Trash")
+        let relocated = home.appendingPathComponent("relocated")
+        let target = relocated.appendingPathComponent("Original.pkg")
+        let store = CleanupExecutor(fixtureHome: home.path)
+        let list = await store.discover()
+        let id = try XCTUnwrap(list.files.first?.id)
+        let check = await store.check(id)
+        XCTAssertNil(check)
+        let move = await store.perform(.trash, id: id)
+        XCTAssertNil(move)
+        await store.setBeforeUnlink {
+            try? FileManager.default.moveItem(at: trash, to: relocated)
+            try? Data("other".utf8).write(to: target, options: .withoutOverwriting)
+        }
+        let issue = await store.perform(.deleteFromTrash, id: id)
+        let contents = try manager.contentsOfDirectory(atPath: relocated.path)
+        let folder = try XCTUnwrap(contents.first { $0.hasPrefix(".diskpulse-") })
+        let saved = relocated.appendingPathComponent(folder).appendingPathComponent("Original.pkg")
+        XCTAssertTrue(issue?.contains(saved.path) == true)
+        let retry = await store.check(id)
+        XCTAssertEqual(retry, issue)
+        let denied = await store.perform(.deleteFromTrash, id: id)
+        XCTAssertNotNil(denied)
+        XCTAssertEqual(try Data(contentsOf: saved), Data("fixture".utf8))
+        XCTAssertEqual(try Data(contentsOf: target), Data("other".utf8))
+    }
+
+    func testRefusesDeletionIfOpenedAfterActivityCheck() async throws {
         let home = try fixture()
         let target = try write(home, "Downloads/Busy.pkg")
         let handle = OSAllocatedUnfairLock<FileHandle?>(initialState: nil)
@@ -159,7 +348,6 @@ import os
         XCTAssertNotNil(issue)
         XCTAssertEqual(try Data(contentsOf: target), Data("fixture".utf8))
     }
-    #endif
 
     func testOnlyScopedPackageDownloadsAndBuildLogsAreDiscovered() async throws {
         let home = try fixture()

@@ -3,6 +3,7 @@ import XCTest
 @testable import DiskPulse
 
 private actor MemoryCleanup: CleanupStore {
+    nonisolated let exclusions = CleanupExclusions()
     let files = CleanupDemo.sample.files
     var operations = [(CleanupAction, UUID)]()
     var paused = false
@@ -54,8 +55,8 @@ private actor MemoryCleanup: CleanupStore {
                 let oldStep = session.step
                 let oldReady = session.ready.map(\.id)
                 let prior = await store.operations.count
-                let lastAction = session.operation
-                switch rng.nextInt(11) {
+                let fromTrash = !session.pendingTrash.isEmpty
+                switch rng.nextInt(13) {
                 case 0, 1, 2: session.toggle(rng.pick(files).id)
                 case 3: session.clear()
                 case 4: await session.review()
@@ -64,6 +65,8 @@ private actor MemoryCleanup: CleanupStore {
                 case 7: await session.execute(.trash)
                 case 8: await session.execute(.delete)
                 case 9: await session.execute(.restore)
+                case 10: await session.recheckTrash()
+                case 11: session.updateExclusions(rng.nextInt(2) == 0 ? ["~/Downloads"] : [])
                 default: await session.execute(.deleteFromTrash)
                 }
                 let new = await store.operations.dropFirst(prior)
@@ -73,15 +76,78 @@ private actor MemoryCleanup: CleanupStore {
                     for (action, id) in new {
                         XCTAssertTrue(session.selection.contains(id))
                         XCTAssertNotEqual(id, blocked)
-                        XCTAssertEqual(action.fromTrash, lastAction == .trash)
+                        XCTAssertEqual(action.fromTrash, fromTrash)
                         XCTAssertEqual(oldStep, action.permanent ? .confirming : action == .trash ? .review : .trash)
                         if action.fromTrash { XCTAssertNotEqual(id, failed) }
                     }
                 }
                 XCTAssertFalse(session.succeeded.contains { $0.id == failed || $0.id == blocked })
-                if session.step == .finished { break }
+                if session.step == .finished && session.pendingTrash.isEmpty { break }
             }
         }
+    }
+
+    func testStoppedTrashBatchRetriesOnlyOutstandingFiles() async {
+        let store = MemoryCleanup()
+        let session = CleanupSession(store: store)
+        await session.load()
+        for file in session.inventory.files { session.toggle(file.id) }
+        await session.review()
+        await session.execute(.trash)
+        let batch = session.ready
+        await store.configure(paused: true)
+        session.confirmDeletion()
+        let task = Task { await session.execute(.deleteFromTrash) }
+        while await store.operations.count == batch.count { await Task.yield() }
+        session.stop()
+        await store.resume()
+        await task.value
+        XCTAssertEqual(session.pendingTrash, Array(batch.dropFirst()))
+        await store.configure(blocked: batch[1].id)
+        await session.recheckTrash()
+        XCTAssertEqual(session.ready, Array(batch.dropFirst(2)))
+        await session.execute(.deleteFromTrash)
+        XCTAssertEqual(session.step, .trash)
+        session.confirmDeletion()
+        await session.execute(.deleteFromTrash)
+        XCTAssertEqual(session.pendingTrash, [batch[1]])
+        await store.configure()
+        await session.recheckTrash()
+        await session.execute(.restore)
+        XCTAssertTrue(session.pendingTrash.isEmpty)
+        let attempted = await store.operations.filter { $0.0.fromTrash }.map(\.1)
+        XCTAssertEqual(attempted, [batch[0].id] + batch.dropFirst(2).map(\.id) + [batch[1].id])
+    }
+
+    func testQuitDrainsInFlightWorkAndRejectsNewActions() async {
+        let model = AppViewModel(source: DemoDataSource())
+        let store = MemoryCleanup()
+        let session = CleanupSession(store: store)
+        model.cleanup = session
+        await session.load()
+        for file in session.inventory.files { session.toggle(file.id) }
+        await session.review()
+        await store.configure(paused: true)
+        let batch = Task { await session.execute(.trash) }
+        while await store.operations.isEmpty { await Task.yield() }
+        model.cleanup = nil
+        XCTAssertTrue(model.cleanup === session)
+        model.beginTermination()
+        XCTAssertTrue(session.stopping)
+        let resume = Task {
+            await Task.yield()
+            await store.resume()
+        }
+        await model.cleanup?.waitForCompletion()
+        XCTAssertEqual(session.step, .finished)
+        await resume.value
+        await batch.value
+        await session.recheckTrash()
+        await session.execute(.restore)
+        model.openCleanup()
+        XCTAssertTrue(model.cleanup === session)
+        let attempts = await store.operations.count
+        XCTAssertEqual(attempts, 1)
     }
 
     func testStopAndDoubleSubmission() async {
