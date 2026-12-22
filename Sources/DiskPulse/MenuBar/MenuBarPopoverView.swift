@@ -244,7 +244,7 @@ struct MenuBarPopoverView: View {
                         openWindow(id: "settings")
                         NSApp.activate(ignoringOtherApps: true)
                     }
-                    Button("Quit DiskPulse") { NSApp.terminate(nil) }
+                    Button("Quit DiskPulse") { model.requestQuit() }
                 } label: {
                     Image(systemName: "slider.horizontal.3").font(.system(size: 12))
                 }

@@ -146,11 +146,12 @@ enum ScanPacing: String, CaseIterable {
     var selectedMover: String?
     var selectedGroup: String?
     private var terminating = false
+    private var quitAfterDismissal: (() -> Void)?
     private var activeCleanup: CleanupSession?
     var cleanup: CleanupSession? {
         get { activeCleanup }
         set {
-            guard activeCleanup?.busy != true, !terminating else { return }
+            guard activeCleanup?.busy != true, !terminating, quitAfterDismissal == nil else { return }
             if activeCleanup !== newValue { activeCleanup?.beginShutdown() }
             activeCleanup = newValue
         }
@@ -161,8 +162,26 @@ enum ScanPacing: String, CaseIterable {
         cleanup?.beginShutdown()
     }
 
+    // AppKit can reject termination before consulting the delegate while a sheet is up.
+    func requestQuit(terminate: @escaping () -> Void = { NSApp.terminate(nil) }) {
+        guard !terminating, quitAfterDismissal == nil else { return }
+        guard let session = cleanup else { terminate(); return }
+        quitAfterDismissal = terminate
+        session.beginShutdown()
+        Task {
+            await session.waitForCompletion()
+            activeCleanup = nil
+        }
+    }
+
+    func cleanupDidDismiss() {
+        guard activeCleanup == nil, let terminate = quitAfterDismissal else { return }
+        quitAfterDismissal = nil
+        terminate()
+    }
+
     func openCleanup(_ category: CleanupCategory = .installers) {
-        guard !terminating, cleanup == nil else { return }
+        guard !terminating, quitAfterDismissal == nil, cleanup == nil else { return }
         if source is LiveDataSource {
             cleanup = CleanupSession(store: CleanupExecutor(excludedPaths: excludedPaths), category: category)
         } else {

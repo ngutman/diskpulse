@@ -150,6 +150,37 @@ private actor MemoryCleanup: CleanupStore {
         XCTAssertEqual(attempts, 1)
     }
 
+    func testMenuQuitStopsWorkBeforeDismissingAndTerminatesOnce() async {
+        let model = AppViewModel(source: DemoDataSource())
+        let store = MemoryCleanup()
+        let session = CleanupSession(store: store)
+        model.cleanup = session
+        await session.load()
+        for file in session.inventory.files { session.toggle(file.id) }
+        await session.review()
+        session.confirmDeletion()
+        await store.configure(paused: true)
+        let batch = Task { await session.execute(.delete) }
+        while await store.operations.isEmpty { await Task.yield() }
+        var calls = 0
+        model.requestQuit { calls += 1 }
+        model.requestQuit { XCTFail("Quit was submitted twice") }
+        XCTAssertTrue(session.stopping)
+        XCTAssertTrue(model.cleanup === session)
+        XCTAssertEqual(calls, 0)
+        await store.resume()
+        await batch.value
+        for _ in 0..<100 where model.cleanup != nil { await Task.yield() }
+        model.openCleanup()
+        XCTAssertNil(model.cleanup)
+        XCTAssertEqual(calls, 0)
+        model.cleanupDidDismiss()
+        model.cleanupDidDismiss()
+        XCTAssertEqual(calls, 1)
+        let attempts = await store.operations.count
+        XCTAssertEqual(attempts, 1)
+    }
+
     func testStopAndDoubleSubmission() async {
         let store = MemoryCleanup()
         await store.configure(paused: true)

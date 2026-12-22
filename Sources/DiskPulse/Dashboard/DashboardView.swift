@@ -31,7 +31,7 @@ struct DashboardView: View {
             footer
         }
         .monospacedDigit().foregroundStyle(t.ink).background(t.base)
-        .sheet(item: $model.cleanup) { CleanupView(session: $0) }
+        .sheet(item: $model.cleanup, onDismiss: model.cleanupDidDismiss) { CleanupView(session: $0) }
         .sheet(isPresented: $model.showingCoverage) { CoverageSheetView(model: model) }
         .sheet(isPresented: $model.showingDiagnostics) { DiagnosticsSheetView(model: model) }
         .alert("Export failed", isPresented: Binding(get: { exportError != nil }, set: { _ in exportError = nil })) {

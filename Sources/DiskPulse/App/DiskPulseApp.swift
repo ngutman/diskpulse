@@ -85,6 +85,9 @@ private struct SettingsCommands: Commands {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
+        CommandGroup(replacing: .appTermination) {
+            Button("Quit DiskPulse") { model.requestQuit() }.keyboardShortcut("q")
+        }
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") {
                 openWindow(id: "settings")
