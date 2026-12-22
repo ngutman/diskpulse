@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/ngutman/diskpulse/releases/latest"><img src="https://img.shields.io/github/v/release/ngutman/diskpulse?style=flat-square&color=3b82f6" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/macOS-14.0%2B-3b82f6?style=flat-square" alt="macOS 14.0+" />
   <img src="https://img.shields.io/badge/Swift-6%20%C2%B7%20Native-1f2937?style=flat-square" alt="Swift 6 Native" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20Local%20%C2%B7%20Read--Only-16a34a?style=flat-square" alt="100% Local Read-Only" />
@@ -123,11 +124,14 @@
 
 ## Quick Start
 
-### Requirements
-- **macOS 14.0 (Sonoma)** or later
-- **Xcode 16+** / **Swift 6.0+** toolchain (zero external SwiftPM dependencies)
+### Download Prebuilt App (macOS 14.0+ · Universal)
+1. Download `DiskPulse-0.1.0-universal.dmg` (or `.zip`) from the **[Latest GitHub Release](https://github.com/ngutman/diskpulse/releases/latest)**.
+2. Drag **DiskPulse.app** to **Applications** and open it — DiskPulse appears quietly in your menu bar (signed &amp; Apple notarized).
+3. *(Optional)* Verify checksums with `shasum -a 256 -c SHA256SUMS.txt`.
 
-### Build &amp; Run
+### Build from Source
+
+Requires **macOS 14.0+** and **Xcode 16+ / Swift 6.0+** (zero external SwiftPM dependencies).
 
 ```bash
 # Clone the repository

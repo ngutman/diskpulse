@@ -10,7 +10,8 @@ Deep architecture and accounting notes live in `ARCHITECTURE.md` — read it bef
 - `Sources/DiskPulse/` — Native Tahoe Glass UI (`Dashboard/`, `Components/`, `MenuBar/`, `Theme/`, `App/`). Menu-bar-only by default (`LSUIElement = true`, optional Dock toggle in Settings).
 - `Tests/DiskPulseTests/` — Unit, integration, regression, Bombadil stateful fuzz (`BombadilFuzzTests.swift`), and Settings fuzz (`SettingsFuzzTests.swift`).
 - `scripts/check.sh` — Canonical pre-commit and release verification gate.
-- `scripts/bundle-app.sh` — Builds, generates `AppIcon.icns`, assembles `dist/DiskPulse.app`, and signs with Keychain `Developer ID Application` (stable TCC identity).
+- `scripts/bundle-app.sh` — Builds, generates `AppIcon.icns`, assembles `dist/DiskPulse.app`, and signs with Keychain `Developer ID Application` (supports `--universal` and `--notarize-sign`).
+- `scripts/release.sh` — Runs gates, builds universal `DiskPulse.app`, signs, notarizes & staples `.app` + `.dmg` + `.zip`, and writes `SHA256SUMS.txt`.
 - `Resources/Info.plist` — Bundle metadata (`LSUIElement`, usage descriptions).
 
 ## Canonical Commands
@@ -30,6 +31,9 @@ swift test --filter SettingsFuzzTests
 
 # 5. Full release gate (required before UI/app/entitlement handoffs & releases)
 ./scripts/check.sh --release
+
+# 6. Universal signed & notarized release artifacts (.dmg, .zip, SHA256SUMS.txt)
+./scripts/release.sh 0.1.0
 
 # 6. Headless demo / screenshot verification (no live disk scan)
 ./dist/DiskPulse.app/Contents/MacOS/DiskPulse --demo

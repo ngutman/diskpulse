@@ -93,7 +93,7 @@ fi
 # ---------------------------------------------------------------------------
 step "2/6 Privacy & secret hygiene"
 
-SCAN_PATHS=(Sources Tests Resources scripts README.md ARCHITECTURE.md AGENTS.md .githooks)
+SCAN_PATHS=(Sources Tests Resources scripts README.md ARCHITECTURE.md AGENTS.md CHANGELOG.md .githooks .github)
 EXISTING_SCAN_PATHS=()
 for p in "${SCAN_PATHS[@]}"; do
   [[ -e "$p" ]] && EXISTING_SCAN_PATHS+=("$p")

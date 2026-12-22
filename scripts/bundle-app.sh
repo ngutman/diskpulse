@@ -2,7 +2,26 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CONFIG="${1:-release}"
+CONFIG="release"
+UNIVERSAL="${DISKPULSE_UNIVERSAL:-0}"
+NOTARIZE_SIGN="${DISKPULSE_SIGN_TIMESTAMP:-0}"
+
+for arg in "$@"; do
+  case "$arg" in
+    debug|release) CONFIG="$arg" ;;
+    --universal)   UNIVERSAL=1 ;;
+    --notarize-sign) NOTARIZE_SIGN=1 ;;
+    --help|-h)
+      echo "Usage: ./scripts/bundle-app.sh [debug|release] [--universal] [--notarize-sign]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $arg" >&2
+      exit 64
+      ;;
+  esac
+done
+
 APP_NAME="DiskPulse"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
@@ -10,15 +29,31 @@ CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
 
-echo "==> Building $APP_NAME ($CONFIG)..."
+ARCH_FLAGS=()
+if [[ "$UNIVERSAL" == "1" ]]; then
+  ARCH_FLAGS=(--arch arm64 --arch x86_64)
+  echo "==> Building $APP_NAME ($CONFIG, universal arm64 + x86_64)..."
+else
+  echo "==> Building $APP_NAME ($CONFIG)..."
+fi
+
 cd "$ROOT_DIR"
-swift build -c "$CONFIG" --product "$APP_NAME"
-BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
+swift build -c "$CONFIG" "${ARCH_FLAGS[@]}" --product "$APP_NAME"
+BIN_DIR="$(swift build -c "$CONFIG" "${ARCH_FLAGS[@]}" --show-bin-path)"
 BIN_PATH="$BIN_DIR/$APP_NAME"
 
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "ERROR: Binary not found at $BIN_PATH" >&2
   exit 1
+fi
+
+if [[ "$UNIVERSAL" == "1" ]]; then
+  ARCHS="$(lipo -archs "$BIN_PATH")"
+  echo "==> Binary architectures: $ARCHS"
+  if [[ "$ARCHS" != *"arm64"* || "$ARCHS" != *"x86_64"* ]]; then
+    echo "ERROR: Expected universal binary (arm64 + x86_64), got: $ARCHS" >&2
+    exit 1
+  fi
 fi
 
 echo "==> Assembling $APP_BUNDLE..."
@@ -140,12 +175,22 @@ if [[ -z "$SIGN_IDENTITY" ]]; then
   SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
     | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
 fi
-if [[ -z "$SIGN_IDENTITY" ]]; then
+if [[ -z "$SIGN_IDENTITY" && "$NOTARIZE_SIGN" != "1" ]]; then
   SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
     | awk -F'"' '/Apple Development:/ { print $2; exit }')"
 fi
 
-if [[ -n "$SIGN_IDENTITY" ]]; then
+# Strip Finder/quarantine xattrs before signing so codesign & notarytool never reject them
+xattr -cr "$APP_BUNDLE"
+
+if [[ "$NOTARIZE_SIGN" == "1" ]]; then
+  if [[ -z "$SIGN_IDENTITY" || "$SIGN_IDENTITY" != Developer\ ID\ Application:* ]]; then
+    echo "ERROR: --notarize-sign requires a 'Developer ID Application' certificate in Keychain." >&2
+    exit 1
+  fi
+  echo "==> Signing $APP_BUNDLE with \"$SIGN_IDENTITY\" (hardened runtime + secure timestamp)..."
+  codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+elif [[ -n "$SIGN_IDENTITY" ]]; then
   echo "==> Signing $APP_BUNDLE with \"$SIGN_IDENTITY\" (stable TCC identity)..."
   codesign --force --deep --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 else
