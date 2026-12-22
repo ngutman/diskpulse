@@ -2,13 +2,19 @@
 
 All notable changes to DiskPulse are documented in this file.
 
-## [Unreleased]
+## [0.2.0] — 2026-12-22
+
+### Added
+- Select downloaded installers, cached Homebrew bottles and Xcode build logs from Explore or Clean up. Review the exact files before moving them to Trash or confirming permanent deletion.
+- Put files back during the same cleanup session. If a new file occupies the original path, DiskPulse preserves it and lets you retry after you resolve the conflict.
+- Inspect storage changes in Trends and see recent activity and history for each alert rule.
 
 ### Changed
 - Full scans can share work inside large folders. Worker counts adapt to available processors and the process limit for open files. Incremental scans keep their existing pacing.
 - Added a local scanner benchmark for comparing elapsed time, CPU time, peak memory, and accounting totals against a Git revision.
 
 ### Fixed
+- Select Explore rows and map tiles on the first click.
 - Retry interrupted directory opens and metadata calls while respecting cancellation.
 
 ## [0.1.0] — 2026-12-22

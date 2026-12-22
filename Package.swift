@@ -11,8 +11,10 @@ let package = Package(
         .executable(name: "DiskPulse", targets: ["DiskPulse"])
     ],
     targets: [
+        .systemLibrary(name: "CleanupPlatform"),
         .target(
             name: "DiskPulseCore",
+            dependencies: ["CleanupPlatform"],
             path: "Sources/DiskPulseCore",
             linkerSettings: [
                 .linkedLibrary("sqlite3"),

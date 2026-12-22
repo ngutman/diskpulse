@@ -15,7 +15,7 @@ Usage: ./scripts/check.sh [--fast | --pre-commit | --release]
 
 Gates run:
   --fast / --pre-commit : Hygiene + Privacy + Safety/Architecture + Full swift test
-  (default)             : Above + Thread Sanitizer (CoreRegressionTests + SettingsFuzzTests)
+  (default)             : Above + Thread Sanitizer (CoreRegressionTests + SettingsFuzzTests + Cleanup)
   --release             : Above + Release app bundle + codesign verify + headless screenshot smoke
 USAGE
       exit 0
@@ -130,12 +130,21 @@ if [[ -z "${DISKPULSE_ALLOW_PERSONAL_EMAIL:-}" && "$GIT_EMAIL" =~ @(gmail|yahoo|
 fi
 
 # ---------------------------------------------------------------------------
-# Gate 3: Read-only, zero-network, no debug cruft, clean layer boundaries
+# Gate 3: Opt-in cleanup, zero-network, no debug cruft, clean layer boundaries
 # ---------------------------------------------------------------------------
-step "3/6 Read-only, zero-network & architecture boundaries"
+step "3/6 Opt-in cleanup, zero-network & architecture boundaries"
 
 rg_must_be_empty "Disallowed network or destructive filesystem API found in Sources/." \
-  -n -e '\b(URLSession|NWConnection|CFStreamCreatePair|removeItem|trashItem|unlink|rmdir)\b' Sources
+  -n -e '\b(URLSession|NWConnection|CFStreamCreatePair|removeItem|trashItem|unlink|rmdir|removefile|rename|renameat|moveItem|replaceItemAt|replaceItem|recycle|exchangedata|truncate|ftruncate)\b' Sources
+
+# Only the opt-in executor may move files or remove its verified private entries.
+CLEANUP_EXECUTOR=Sources/DiskPulseCore/Engine/CleanupExecutor.swift
+rg_must_be_empty "Cleanup operations must stay inside CleanupExecutor." \
+  -n --glob "!$CLEANUP_EXECUTOR" -e '\b(unlinkat|renameatx_np|renamex_np|removeat)\b' Sources
+rg_must_be_empty "Only AppViewModel may create the live cleanup executor." \
+  -n --glob '!Sources/DiskPulse/App/AppViewModel.swift' -e 'CleanupExecutor\s*\(' Sources
+rg_must_be_empty "Unexpected removal target in cleanup executor." \
+  -n -P '\bunlinkat\b(?!\(holding\.fd, name, flags\)|\(source\.fd, folder, AT_REMOVEDIR\))' "$CLEANUP_EXECUTOR"
 
 rg_must_be_empty "Stray print()/debugPrint() found in Sources/. Use DiagnosticsRecorder / gated os.Logger." \
   -n -e '(^|[^A-Za-z0-9_])(print|debugPrint)\s*\(' Sources
@@ -153,9 +162,10 @@ swift test
 # Gate 5: Thread Sanitizer (concurrency & settings races)
 # ---------------------------------------------------------------------------
 if [[ "$MODE" == "default" || "$MODE" == "release" ]]; then
-  step "5/6 Thread Sanitizer (CoreRegressionTests + SettingsFuzzTests)"
-  TSAN_SCRATCH="/tmp/dp-tsan-check"
+  step "5/6 Thread Sanitizer (CoreRegressionTests + SettingsFuzzTests + Cleanup)"
+  TSAN_SCRATCH="$ROOT_DIR/.build/tsan-check"
   swift test --sanitize=thread --scratch-path "$TSAN_SCRATCH" --filter CoreRegressionTests
+  swift test --sanitize=thread --scratch-path "$TSAN_SCRATCH" --filter Cleanup
   swift test --sanitize=thread --scratch-path "$TSAN_SCRATCH" --filter SettingsFuzzTests/testRapidSettingsToggleOrderingRaceFuzz
   swift test --sanitize=thread --scratch-path "$TSAN_SCRATCH" --filter SettingsFuzzTests/testBombadilStatefulSettingsAndCoordinatorFuzz
 else
@@ -175,8 +185,11 @@ if [[ "$MODE" == "release" ]]; then
   trap 'rm -rf "$SHOT_DIR"' EXIT
   ./dist/DiskPulse.app/Contents/MacOS/DiskPulse --render-screenshots "$SHOT_DIR"
   SHOT_COUNT="$(find "$SHOT_DIR" -maxdepth 1 -name '*.png' | wc -l | tr -d ' ')"
-  if (( SHOT_COUNT < 8 )); then
-    fail "Expected at least 8 rendered screenshots, got $SHOT_COUNT."
+  for shot in 09-cleanup-dark 10-cleanup-light 11-cleanup-confirmation 12-explore-cleanup; do
+    [[ -s "$SHOT_DIR/$shot.png" ]] || fail "Missing $shot.png"
+  done
+  if (( SHOT_COUNT < 12 )); then
+    fail "Expected at least 12 rendered screenshots, got $SHOT_COUNT."
   fi
   echo "    Verified $SHOT_COUNT rendered 2x screenshots."
 else

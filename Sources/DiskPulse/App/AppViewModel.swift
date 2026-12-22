@@ -124,9 +124,10 @@ enum ScanPacing: String, CaseIterable {
     var excludedPaths: [String] {
         didSet {
             let clean = Self.sanitizeExcludedPaths(excludedPaths)
-            if clean != excludedPaths {
-                excludedPaths = clean
-                return
+            if clean != excludedPaths { excludedPaths = clean }
+            if clean != oldValue {
+                cleanup?.updateExclusions(clean)
+                draft?.updateExclusions(clean)
             }
             UserDefaults.standard.set(clean, forKey: Self.excludedPathsKey)
             syncMonitoringSettings()
@@ -147,6 +148,76 @@ enum ScanPacing: String, CaseIterable {
     var query = ""
     var selectedMover: String?
     var selectedGroup: String?
+    private var terminating = false
+    private var quitAfterDismissal: (() -> Void)?
+    private var activeCleanup: CleanupSession?
+    var cleanup: CleanupSession? {
+        get { activeCleanup }
+        set {
+            guard activeCleanup?.canDismiss != false, !terminating, quitAfterDismissal == nil else { return }
+            if let current = activeCleanup, current !== newValue {
+                current.beginShutdown()
+                draft?.retain(current.retainedQueue)
+                if draft?.files.isEmpty == true { draft = nil }
+            }
+            activeCleanup = newValue
+        }
+    }
+
+    func beginTermination() {
+        terminating = true
+        cleanup?.beginShutdown()
+    }
+
+    // AppKit can reject termination before consulting the delegate while a sheet is up.
+    func requestQuit(terminate: @escaping () -> Void = { NSApp.terminate(nil) }) {
+        guard !terminating, quitAfterDismissal == nil else { return }
+        guard let session = cleanup else { terminate(); return }
+        quitAfterDismissal = terminate
+        session.beginShutdown()
+        Task {
+            await session.waitForCompletion()
+            activeCleanup = nil
+            // A closed or miniaturized parent may never deliver SwiftUI's onDismiss.
+            try? await Task.sleep(for: .seconds(1))
+            cleanupDidDismiss()
+        }
+    }
+
+    func cleanupDidDismiss() {
+        guard activeCleanup == nil, let terminate = quitAfterDismissal else { return }
+        quitAfterDismissal = nil
+        terminate()
+    }
+
+    private let makeCleanupStore: () -> any CleanupStore
+    private var draft: CleanupDraft?
+    var cleanupQueue: [String: CleanupFile] { draft?.files ?? [:] }
+    var addingToCleanup: Set<String> { draft?.adding ?? [] }
+
+    private func cleanupDraft() -> CleanupDraft {
+        if let draft { return draft }
+        let created = CleanupDraft(store: makeCleanupStore(), exclusions: excludedPaths)
+        draft = created
+        return created
+    }
+
+    func toggleCleanup(_ item: ClassifiedItem) async -> String? {
+        guard !terminating, quitAfterDismissal == nil, cleanup == nil else { return nil }
+        return await cleanupDraft().toggle(item)
+    }
+
+    func openCleanup(_ category: CleanupCategory? = nil) {
+        guard !terminating, quitAfterDismissal == nil, cleanup == nil, addingToCleanup.isEmpty else { return }
+        let queue = cleanupDraft()
+        let first = CleanupCategory.allCases.first { kind in queue.files.values.contains { $0.category == kind } }
+        cleanup = CleanupSession(store: queue.store, category: category ?? first ?? .installers,
+                                 queued: Set(queue.files.values.map(\.id))) { [weak self] files in
+            guard let source = self?.source as? LiveDataSource else { return }
+            Task { await source.refreshAfterCleanup(files) }
+        }
+    }
+
     var showingCoverage = false
     var showingDiagnostics = false
     var diagnosticsEnabled: Bool {
@@ -179,8 +250,12 @@ enum ScanPacing: String, CaseIterable {
     static let gitInspectionKey = "diskpulse.monitoring.gitInspection"
     static let redactExportsKey = "diskpulse.privacy.redactExports"
 
-    init(source: any DiskPulseDataSource, diagnosticsEnabled: Bool? = nil) {
+    init(source: any DiskPulseDataSource, diagnosticsEnabled: Bool? = nil,
+         cleanupStore: (() -> any CleanupStore)? = nil) {
         self.source = source
+        if let cleanupStore { makeCleanupStore = cleanupStore }
+        else if source is LiveDataSource { makeCleanupStore = { CleanupExecutor(excludedPaths: []) } }
+        else { makeCleanupStore = { CleanupDemo() } }
         let defaults = UserDefaults.standard
         let verboseFlag = CommandLine.arguments.contains("--verbose-diagnostics")
         self.appearance = Appearance(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
@@ -219,39 +294,7 @@ enum ScanPacing: String, CaseIterable {
     /// Rejects relative paths, control characters, `..` traversal, foreign-user `~name` paths,
     /// root `/`, `/System/Volumes/Data`, `/System`, `/Users`, and bare home `~`.
     static func normalizeExcludedPath(_ raw: String, homeDirectory: String = NSHomeDirectory()) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              trimmed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
-            return nil
-        }
-        guard trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") else { return nil }
-        let rawComponents = trimmed.split(separator: "/")
-        guard !rawComponents.contains("..") else { return nil }
-
-        let home = (homeDirectory as NSString).standardizingPath
-        let expanded: String
-        if trimmed.hasPrefix("~/") {
-            let suffix = String(trimmed.dropFirst(2))
-            expanded = home + "/" + suffix
-        } else {
-            expanded = trimmed
-        }
-        var standardized = (expanded as NSString).standardizingPath
-        if standardized.count > 1 && standardized.hasSuffix("/") {
-            standardized.removeLast()
-        }
-        let dataPrefix = "/System/Volumes/Data"
-        if standardized == dataPrefix { return nil }
-        if standardized.hasPrefix(dataPrefix + "/") {
-            standardized = String(standardized.dropFirst(dataPrefix.count))
-            if standardized.isEmpty { return nil }
-        }
-        let forbidden: Set<String> = ["/", "/System", "/Users", dataPrefix, home]
-        guard standardized.hasPrefix("/"), !forbidden.contains(standardized) else { return nil }
-        if standardized.hasPrefix(home + "/") {
-            return "~/" + String(standardized.dropFirst(home.count + 1))
-        }
-        return standardized
+        StorageExclusion.normalized(raw, homeDirectory: homeDirectory)
     }
 
     static func sanitizeExcludedPaths(_ raw: [String], homeDirectory: String = NSHomeDirectory()) -> [String] {
@@ -259,7 +302,7 @@ enum ScanPacing: String, CaseIterable {
         var result: [String] = []
         for entry in raw {
             guard let normalized = normalizeExcludedPath(entry, homeDirectory: homeDirectory) else { continue }
-            if seen.insert(normalized).inserted {
+            if seen.insert(StorageExclusion.absolute(normalized, home: homeDirectory).lowercased()).inserted {
                 result.append(normalized)
             }
         }
@@ -309,7 +352,7 @@ enum ScanPacing: String, CaseIterable {
     @discardableResult
     func addExcludedPath(_ raw: String) -> Bool {
         guard let normalized = Self.normalizeExcludedPath(raw) else { return false }
-        if !excludedPaths.contains(normalized) {
+        if !excludedPaths.contains(where: { $0.lowercased() == normalized.lowercased() }) {
             excludedPaths.append(normalized)
         }
         return true
@@ -504,7 +547,7 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
         var records = [ClassifiedItem]()
         var changes = [TimeWindow: [DeltaEntry]]()
         func add(_ name: String, _ path: String, _ size: Double, _ purpose: PurposeCategory, _ owner: String,
-                 _ location: String, _ tier: CleanupTier, volume: String = "Data", cap: Double? = nil,
+                 _ location: String, _ tier: CleanupTier, isDirectory: Bool? = true, volume: String = "Data", cap: Double? = nil,
                  flags: APFSFlags = [], process: String? = nil, note: String? = nil,
                  caveat: String = "Allocated blocks", change: [TimeWindow: Double] = [:]) {
             let item = ClassifiedItem(id: path, name: name, path: path, allocatedBytes: gb(size),
@@ -512,7 +555,7 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
                 cleanup: tier, volume: volume, safetyNote: note ?? tier.defaultGuidance, apfsCaveat: caveat, flags: flags,
                 attribution: .init(confidence: process != nil ? .observedOpen :
                     (volume != "Data" || purpose == .unattributed ? .volumeTelemetry : .pathOwner),
-                    processName: process, ownerLabel: owner))
+                    processName: process, ownerLabel: owner), isDirectory: isDirectory)
             records.append(item)
             for window in TimeWindow.allCases {
                 let delta = gb(change[window] ?? 0)
@@ -521,7 +564,7 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
             }
         }
         add("Docker virtual disk", "~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw", 84.5,
-            .containersAndVMs, "Docker", "User Library", .manageInApp, cap: 128, flags: .sparse,
+            .containersAndVMs, "Docker", "User Library", .manageInApp, isDirectory: false, cap: 128, flags: .sparse,
             process: "com.docker.virtualization",
             note: "Docker.raw is a sparse virtual disk. Review images and build caches in Docker Desktop before compacting it. Deleting the file directly can destroy containers and volumes.",
             caveat: "Sparse allocated blocks", change: [.m15: 2.1, .h1: 5.8, .h2: 9.4, .h24: 14.8, .d7: 24.5])
@@ -552,7 +595,10 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
             "User Library", .keepByDefault, change: [.h24: 0.4, .d7: 1.8])
         add("Photos Library", "~/Pictures/Photos Library.photoslibrary", 46.0, .personal, "Photos", "Home folders",
             .archiveOrOffload, change: [.h24: 0.2, .d7: 1.1])
-        add("Movies & media", "~/Movies", 39.9, .personal, "Media", "Home folders", .archiveOrOffload)
+        add("Movies & media", "~/Movies", 28.9, .personal, "Media", "Home folders", .archiveOrOffload)
+        for file in CleanupDemo.sample.files.prefix(2) {
+            add(file.name, file.path, Double(file.bytes) / 1e9, .personal, "Downloads", "Home folders", .archiveOrOffload, isDirectory: false)
+        }
         add("Linux Dev · Parallels", "~/Parallels/Linux Dev.pvm", 28.0, .containersAndVMs, "Parallels",
             "Home folders", .manageInApp, cap: 64, flags: .sparse, change: [.d7: 0.5])
         add("Backblaze", "/Library/Backblaze.bzpkg", 14.5, .backupsAndSync, "Backblaze", "Shared & Library", .keepByDefault)
@@ -561,10 +607,10 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
         add("macOS & system data", "/private/var/db", 47.0, .systemAndCaches, "macOS", "Private & temp", .systemManaged)
         for volume in volumes where ["System", "Preboot", "Recovery"].contains(volume.role) {
             add(volume.name, "APFS · " + volume.name, Double(volume.capacityConsumedBytes) / 1e9,
-                .systemAndCaches, "macOS", "APFS volumes", .systemManaged, volume: volume.name)
+                .systemAndCaches, "macOS", "APFS volumes", .systemManaged, isDirectory: nil, volume: volume.name)
         }
         add("Data volume difference", "APFS · Data", 1.5, .unattributed, "APFS", "APFS volumes",
-            .unclassified, caveat: "Unattributed allocation")
+            .unclassified, isDirectory: nil, caveat: "Unattributed allocation")
         items = records
         deltas = changes
 

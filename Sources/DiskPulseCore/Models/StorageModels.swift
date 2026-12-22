@@ -114,7 +114,7 @@ public enum AttributionConfidence: String, Codable, Sendable {
 
 public enum MonitoringMode: String, Codable, Sendable {
     case readOnly = "Read-Only"
-    case cleanupEnabled = "Cleanup Opt-In"
+    case cleanupEnabled = "Cleanup Opt-In" // Legacy decoding only. Never authorizes a file operation.
 }
 
 public enum WatcherHealth: String, Codable, Sendable {
@@ -426,6 +426,8 @@ public struct ClassifiedItem: Codable, Sendable, Identifiable, Hashable {
     public let attribution: ProcessAttribution
     public let gitMetadata: GitWorktreeMetadata?
     public let modifiedAt: Date?
+    // Older stored snapshots have no file type. Unknown types cannot be queued.
+    public let isDirectory: Bool?
     public let isRemainder: Bool
 
     public var isSparseSignificant: Bool {
@@ -449,7 +451,8 @@ public struct ClassifiedItem: Codable, Sendable, Identifiable, Hashable {
         attribution: ProcessAttribution,
         gitMetadata: GitWorktreeMetadata? = nil,
         modifiedAt: Date? = nil,
-        isRemainder: Bool = false
+        isRemainder: Bool = false,
+        isDirectory: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -468,6 +471,7 @@ public struct ClassifiedItem: Codable, Sendable, Identifiable, Hashable {
         self.gitMetadata = gitMetadata
         self.modifiedAt = modifiedAt
         self.isRemainder = isRemainder
+        self.isDirectory = isDirectory
     }
 }
 

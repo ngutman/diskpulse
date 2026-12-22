@@ -6,6 +6,11 @@ import Darwin
 struct DiskPulseApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
+    static func isQuitShortcut(_ characters: String?, modifiers: NSEvent.ModifierFlags) -> Bool {
+        characters?.lowercased() == "q" &&
+            modifiers.intersection([.command, .option, .control, .shift]) == .command
+    }
+
     init() {
         let arguments = CommandLine.arguments
         if let index = arguments.firstIndex(of: "--render-screenshots") {
@@ -55,7 +60,23 @@ struct DiskPulseApp: App {
         return AppViewModel(source: LiveDataSource())
     }()
 
+    private var quitMonitor: Any?
+
+    // Dock sends a Quit Apple event. AppKit otherwise rejects it before consulting
+    // applicationShouldTerminate while a document-modal sheet is open.
+    @objc private func handleQuit(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
+        model.requestQuit()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleQuit(_:reply:)),
+            forEventClass: AEEventClass(kCoreEventClass), andEventID: AEEventID(kAEQuitApplication))
+        quitMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.model.cleanup != nil,
+                  DiskPulseApp.isQuitShortcut(event.charactersIgnoringModifiers, modifiers: event.modifierFlags) else { return event }
+            self.model.requestQuit()
+            return nil
+        }
         model.applyDockPolicy()
         if !model.openDashboardOnLaunch && !CommandLine.arguments.contains("--demo") {
             DispatchQueue.main.async {
@@ -69,8 +90,10 @@ struct DiskPulseApp: App {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let live = model.source as? LiveDataSource else { return .terminateNow }
-        // AppKit can exit immediately after willTerminate. Let the actor close its watcher first.
+        // Stop accepting cleanup work before yielding to queued button actions.
+        model.beginTermination()
         Task {
+            await model.cleanup?.waitForCompletion()
             await live.stop()
             sender.reply(toApplicationShouldTerminate: true)
         }
@@ -83,6 +106,9 @@ private struct SettingsCommands: Commands {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
+        CommandGroup(replacing: .appTermination) {
+            Button("Quit DiskPulse") { model.requestQuit() }.keyboardShortcut("q")
+        }
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") {
                 openWindow(id: "settings")
@@ -122,8 +148,20 @@ private struct SettingsCommands: Commands {
         try save("05-explore-tree-dark", .explore, .tree)
         try save("06-trends-dark", .trends)
         try save("07-alerts-dark", .alerts)
+        let cleanup = CleanupSession(store: CleanupDemo())
+        if let first = cleanup.inventory.files.first { cleanup.toggle(first.id) }
+        for scheme in [ColorScheme.dark, .light] {
+            let name = scheme == .dark ? "09-cleanup-dark.png" : "10-cleanup-light.png"
+            try write(CleanupView(session: cleanup), size: CGSize(width: 768, height: 542),
+                      scheme: scheme, url: directory.appendingPathComponent(name))
+        }
+        try write(CleanupView(session: .demoConfirmation()), size: CGSize(width: 768, height: 542),
+                  scheme: .dark, url: directory.appendingPathComponent("11-cleanup-confirmation.png"))
         try write(MenuBarPopoverView(model: model), size: CGSize(width: 356, height: 430), scheme: .dark,
                   url: directory.appendingPathComponent("08-menubar-popover-dark.png"))
+        model.dimension = .items
+        model.query = "Downloads"
+        try save("12-explore-cleanup", .explore)
     }
 
     private static func write(_ view: some View, size: CGSize, scheme: ColorScheme, url: URL) throws {

@@ -7,7 +7,6 @@ struct ItemInspectorView: View {
     var delta: Int64 = 0
     var group: StorageGroup?
     @Environment(\.tahoe) private var t
-    @State private var showPreflight = false
     @State private var feedback: String?
     private let provider = DefaultItemActionProvider()
 
@@ -121,10 +120,11 @@ struct ItemInspectorView: View {
     private func actions(_ item: ClassifiedItem) -> some View {
         let actions = provider.actions(for: item, mode: model.source.monitoringMode)
         let path = (item.path as NSString).expandingTildeInPath
+        let pick = CleanupCategory.candidate(item)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 ForEach(actions.filter { $0.isPrimary || $0.kind == .revealInFinder }) { action in
-                    actionButton(action)
+                    actionButton(action, emphasize: pick == nil)
                 }
                 if path.hasPrefix("/") {
                     Button("Copy Path") { copy(path) }.buttonStyle(GlassButton())
@@ -133,29 +133,34 @@ struct ItemInspectorView: View {
                     Button("View coverage") { model.showingCoverage = true }.buttonStyle(GlassButton(primary: true))
                 }
             }
-            HStack(spacing: 7) {
-                ForEach(actions.filter { $0.kind == .copyDiagnosticCommand }) { action in actionButton(action) }
-                Button { showPreflight = true } label: {
-                    Label("Stage clear (off)", systemImage: "lock")
-                        .font(.system(size: 11.5)).foregroundStyle(t.muted).padding(.horizontal, 9).padding(.vertical, 7)
-                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(t.muted.opacity(0.65), style: StrokeStyle(lineWidth: 0.8, dash: [4, 3])))
+            ForEach(actions.filter { $0.kind == .copyDiagnosticCommand }) { action in actionButton(action) }
+            if let pick {
+                let queued = model.cleanupQueue[pick.path] != nil
+                HStack(spacing: 7) {
+                    Button {
+                        Task { feedback = await model.toggleCleanup(item) }
+                    } label: {
+                        Label(queued ? "Remove from cleanup" : "Add to cleanup",
+                              systemImage: queued ? "minus.circle" : "plus.circle")
+                    }
+                    .buttonStyle(GlassButton(primary: !queued))
+                    .disabled(model.addingToCleanup.contains(pick.path))
+                    if queued {
+                        Button("Open cleanup…") { model.openCleanup(pick.category) }.buttonStyle(GlassButton(primary: true))
+                    }
                 }
-                .buttonStyle(.plain).popover(isPresented: $showPreflight) {
-                    let result = provider.preflight(for: item, mode: model.source.monitoringMode,
-                                                    localSnapshotCount: model.source.coverage.localSnapshotCount)
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Cleanup is unavailable").font(.headline)
-                        ForEach(result.blockers, id: \.self) { blocker in
-                            Label(blocker.rawValue, systemImage: "lock").font(.callout)
-                        }
-                        Text(result.recommendedStrategy).foregroundStyle(.secondary)
-                    }.padding(16).frame(width: 310).fixedSize(horizontal: false, vertical: true)
-                }
+            } else if let location = CleanupCategory.location(item.path), location.path == "~/" + location.category.root,
+                      item.isDirectory == true || item.isRemainder {
+                Button("Browse \(location.category.rawValue.lowercased())…") { model.openCleanup(location.category) }
+                    .buttonStyle(GlassButton())
+            } else if let reason = CleanupCategory.protectionReason(item) {
+                Label(reason, systemImage: "lock").font(.caption).foregroundStyle(t.sub)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
-    private func actionButton(_ action: ItemAction) -> some View {
+    private func actionButton(_ action: ItemAction, emphasize: Bool = true) -> some View {
         Button(action.title) {
             guard let payload = action.payload else { return }
             switch action.kind {
@@ -167,7 +172,7 @@ struct ItemInspectorView: View {
                 if let url = URL(string: payload) { NSWorkspace.shared.open(url) }
             case .stageForCleanup, .openInTerminal: break
             }
-        }.buttonStyle(GlassButton(primary: action.isPrimary)).disabled(!action.isEnabled).help(action.detail ?? action.title)
+        }.buttonStyle(GlassButton(primary: emphasize && action.isPrimary)).disabled(!action.isEnabled).help(action.detail ?? action.title)
     }
 
     private func copy(_ value: String) {

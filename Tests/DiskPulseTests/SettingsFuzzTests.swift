@@ -387,6 +387,8 @@ final class SettingsFuzzTests: XCTestCase {
             (($0 as NSString).expandingTildeInPath as NSString).standardizingPath == NSHomeDirectory() + "/Library/Caches"
         }
         XCTAssertEqual(cachesMatches.count, 1, "Duplicate canonical paths for ~/Library/Caches: \(model.excludedPaths)")
+        XCTAssertEqual(AppViewModel.sanitizeExcludedPaths(["~/Library/Caches", "~/library/caches",
+            "/System/Volumes/Data/Users/demo/LIBRARY/Caches"], homeDirectory: "/Users/demo"), ["~/Library/Caches"])
 
         // Randomized path fuzzer (3,000 inputs)
         let tokens = ["", "/", "~", "~/", "~bob", "..", ".", "Library", "Caches", "tmp", "private", "a\0b", "a\nb", "dir ", "🚀", "System", "Volumes", "Data"]

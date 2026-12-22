@@ -44,10 +44,22 @@ enum DefaultRulePack {
     static func match(_ path: String) -> Rule {
         let p = path.lowercased()
         if p.under("/nix") || p == "nix store" || p.hasSuffix("/nix store") { return nix }
+        if let location = CleanupCategory.location(path), CleanupCategory.accepts(location) {
+            switch location.category {
+            case .logs:
+                return Rule(.development, "Xcode & developer tools", .reviewCaches,
+                            "This is a build report. Removing it can leave a missing report in Xcode’s history.")
+            case .packages:
+                return Rule(.development, "Homebrew", .reviewCaches,
+                            "Homebrew may need to download this bottle again. Cache links may stop working.")
+            case .installers: break
+            }
+        }
         if p.under("/applications/xcode.app", "~/applications/xcode.app", "/library/developer", "~/library/developer")
-            || p.contains("iossimulatorruntime") || p.contains("watchossimulatorruntime") {
+            || p.contains("simulatorruntime") {
             return Rule(.development, "Xcode & developer tools", .manageInApp,
-                        "Manage runtimes in Xcode. Removing one affects every simulator using that version.",
+                        p.contains("simulatorruntime") ? "Manage runtimes in Xcode. Removing one affects every simulator using that version." :
+                        "Manage Xcode components and project data in Xcode.",
                         flags: .cloneHeavy, caveat: shared)
         }
         if p.under("/system", "/private/var", "/var") { return system }

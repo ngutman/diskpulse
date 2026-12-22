@@ -12,7 +12,7 @@
   <a href="https://github.com/ngutman/diskpulse/releases/latest"><img src="https://img.shields.io/github/v/release/ngutman/diskpulse?style=flat-square&color=3b82f6" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/macOS-14.0%2B-3b82f6?style=flat-square" alt="macOS 14.0+" />
   <img src="https://img.shields.io/badge/Swift-6%20%C2%B7%20Native-1f2937?style=flat-square" alt="Swift 6 Native" />
-  <img src="https://img.shields.io/badge/Privacy-100%25%20Local%20%C2%B7%20Read--Only-16a34a?style=flat-square" alt="100% Local Read-Only" />
+  <img src="https://img.shields.io/badge/Privacy-100%25%20Local%20%C2%B7%20Opt--in%20Cleanup-16a34a?style=flat-square" alt="100% Local · Opt-in cleanup" />
   <img src="https://img.shields.io/badge/Dependencies-Zero-334155?style=flat-square" alt="Zero Dependencies" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-475569?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -51,7 +51,7 @@
       <br />
       <strong>🗺️ Multi-Lens Snapshot Explorer</strong>
       <br />
-      <sub>Drill by Purpose, Software, Location, Cleanup, or APFS Volume across List, Spatial Map, and Disk Tree.</sub>
+      <sub>Drill by Purpose, Software, Location, Advice, or APFS Volume across List, Spatial Map, and Disk Tree.</sub>
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/trends-dark.png" alt="DiskPulse Storage Trends" />
@@ -74,13 +74,26 @@
         🥧 <strong>Minimalist Sector Pie</strong> — Lives quietly in your menu bar (hidden from Dock by default) with live Top 5 movers across <code>15m / 2h / 24h / 7d</code>.<br /><br />
         🎯 <strong>Process Attribution</strong> — Spike-triggered <code>libproc</code> checks flag active writers like <code>Docker</code> with explicit confidence badges.<br /><br />
         🔔 <strong>Smart Alerts</strong> — Low free space, burn-rate spikes, and custom path watchlists with hysteresis and snooze.<br /><br />
-        🔒 <strong>Read-Only Handoffs</strong> — Reveal in Finder, open owning app, or copy diagnostic commands. Never deletes files.
+        🔒 <strong>Opt-in space cleanup</strong> — Select local files, review their paths and move them to Trash or confirm permanent deletion.
       </p>
     </td>
   </tr>
 </table>
 
 ---
+
+## Clean up space
+
+Select a file in **Explore → Items** and click **Add to cleanup** in the inspector. Keep browsing to add more, or click **Remove from cleanup** to undo a selection. The dashboard’s **Clean up** button shows the count and opens the picker. Only files you queued and DiskPulse can still verify start checked. Closing before any file action keeps your Explore selections. Uncheck files or use **Clear selection** to remove them from the queue. The **Advice** view groups storage by general guidance.
+
+You can also open **Clean up** directly. It lists local disk images and flat installer packages directly in Downloads, Homebrew bottle downloads and Xcode build activity logs. System-managed simulator images stay protected. Check the full paths in **Review cleanup** before continuing.
+
+- **Move to Trash** keeps the files on disk. Use **Put back** in the same session to restore them, or delete only this batch permanently. After closing the sheet, restore files manually by dragging them out of Trash in Finder. If a name already exists in Trash, DiskPulse uses a unique name and shows its location. Put back always requires the original name to be free. DiskPulse never empties your entire Trash.
+- If you stop a batch or a file cannot be restored or deleted from Trash, use **Review remaining…** before closing. DiskPulse rechecks unresolved files and requires a new confirmation for permanent deletion.
+- **Delete permanently** bypasses Trash when used directly. This requires a separate confirmation and cannot be undone. The results show net free-space change across the APFS container. Snapshots, shared blocks and other disk activity can affect the reading.
+- Review checks whether DiskPulse can write to Trash without listing its contents. If it is unavailable, DiskPulse disables **Move to Trash** and explains how to check permissions. DiskPulse never switches from a failed move to permanent deletion. Files in use, changed targets, links and cloud placeholders are excluded or skipped.
+
+Try the workflow with synthetic data using `--demo`. Demo cleanup never touches your files.
 
 ## How It Compares
 
@@ -125,7 +138,7 @@
 ## Quick Start
 
 ### Download Prebuilt App (macOS 14.0+ · Universal)
-1. Download `DiskPulse-0.1.0-universal.dmg` (or `.zip`) from the **[Latest GitHub Release](https://github.com/ngutman/diskpulse/releases/latest)**.
+1. Download `DiskPulse-0.2.0-universal.dmg` (or `.zip`) from the **[Latest GitHub Release](https://github.com/ngutman/diskpulse/releases/latest)**.
 2. Drag **DiskPulse.app** to **Applications** and open it — DiskPulse appears quietly in your menu bar (signed &amp; Apple notarized).
 3. *(Optional)* Verify checksums with `shasum -a 256 -c SHA256SUMS.txt`.
 
@@ -185,5 +198,5 @@ DiskPulse ships with an off-by-default diagnostics flight recorder for inspectin
 
 ## Architecture &amp; License
 
-- See [ARCHITECTURE.md](ARCHITECTURE.md) for the module layout, APFS accounting model, and Phase-2 cleanup expansion boundary (`ItemActionProvider` + `CleanupPreflight`).
+- See [ARCHITECTURE.md](ARCHITECTURE.md) for the module layout, APFS accounting model, and the opt-in cleanup boundary (`CleanupSession` + `CleanupExecutor`).
 - Released under the [MIT License](LICENSE).

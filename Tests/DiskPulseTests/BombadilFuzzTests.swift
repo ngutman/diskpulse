@@ -5,7 +5,7 @@ import XCTest
 
 // MARK: - Deterministic Seeded PRNG (Reproducible via FUZZ_SEED)
 
-private struct SeededRNG: Sendable {
+struct SeededRNG: Sendable {
     private var state: UInt64
 
     init(seed: UInt64) {
@@ -692,14 +692,14 @@ final class BombadilFuzzTests: XCTestCase {
             XCTAssertEqual(sumGroups, sumFiltered)
             XCTAssertGreaterThanOrEqual(tree.count, 0)
 
-            // Preflight & actions never crash and never enable stageForCleanup in read-only mode
+            // Snapshot actions cannot grant cleanup authority
             if let pick = filtered.first {
                 let actions = actionProvider.actions(for: pick, mode: .readOnly)
-                for act in actions where act.kind == .stageForCleanup {
-                    XCTAssertFalse(act.isEnabled, "stageForCleanup must remain disabled in readOnly mode")
+                XCTAssertFalse(actions.contains { $0.kind == .stageForCleanup })
+                XCTAssertFalse(actionProvider.actions(for: pick, mode: .cleanupEnabled).contains { $0.kind == .stageForCleanup })
+                if let pick = CleanupCategory.candidate(pick) {
+                    XCTAssertTrue(CleanupCategory.accepts(pick))
                 }
-                let pre = actionProvider.preflight(for: pick, mode: .readOnly, localSnapshotCount: rng.nextInt(3))
-                XCTAssertTrue(pre.blockers.contains(.readOnlyModeActive))
             }
 
             // Young-history runway invariant (<6h must ALWAYS yield nil)
