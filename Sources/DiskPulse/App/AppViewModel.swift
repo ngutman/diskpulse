@@ -62,7 +62,7 @@ enum MenuBarReadout: String, CaseIterable {
     var hasSnapshot: Bool { source.snapshot.capacityCeilingBytes > 0 }
 
     var appearance: Appearance = .system
-    var menuBarReadout: MenuBarReadout = MenuBarReadout(rawValue: UserDefaults.standard.string(forKey: "diskpulse.menubar.readout") ?? "") ?? .compact {
+    var menuBarReadout: MenuBarReadout = MenuBarReadout(rawValue: UserDefaults.standard.string(forKey: "diskpulse.menubar.readout") ?? "") ?? .iconOnly {
         didSet { UserDefaults.standard.set(menuBarReadout.rawValue, forKey: "diskpulse.menubar.readout") }
     }
     var menuBarIncludePurgeable: Bool = UserDefaults.standard.bool(forKey: "diskpulse.menubar.includePurgeable") {
