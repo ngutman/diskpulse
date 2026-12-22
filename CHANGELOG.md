@@ -2,6 +2,15 @@
 
 All notable changes to DiskPulse are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Full scans can share work inside large folders. Worker counts adapt to available processors and the process limit for open files. Incremental scans keep their existing pacing.
+- Added a local scanner benchmark for comparing elapsed time, CPU time, peak memory, and accounting totals against a Git revision.
+
+### Fixed
+- Retry interrupted directory opens and metadata calls while respecting cancellation.
+
 ## [0.1.0] — 2026-12-22
 
 First public release of **DiskPulse** — a 100% local, zero-network, read-only-by-default native macOS storage radar and interactive APFS snapshot explorer.
