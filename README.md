@@ -5,7 +5,7 @@
 <h1 align="center">DiskPulse</h1>
 
 <p align="center">
-  <strong>Know <em>why</em> your Mac SSD just lost 15 GB — in real time, 100% locally.</strong>
+  <strong>Know <em>why</em> your Mac SSD just gained 30 GB — in real time, 100% locally.</strong>
 </p>
 
 <p align="center">
@@ -43,7 +43,7 @@
 
 ## Features
 
-Most disk utilities only tell you **what is big right now**. DiskPulse starts with **What Changed** — continuously tracking your internal APFS container with `FSEvents`, `getattrlistbulk`, and same-user `libproc` so you can trace sudden space drops directly to a growing `Docker.raw`, Xcode `DerivedData`, git worktree, or cache.
+Most disk utilities only tell you **what is big right now**. DiskPulse starts with **What Changed** — continuously tracking your internal APFS container with `FSEvents`, `getattrlistbulk`, and same-user `libproc` so you can trace sudden storage spikes directly to a growing `Docker.raw`, Xcode `DerivedData`, git worktree, or cache.
 
 <table>
   <tr>
