@@ -230,6 +230,8 @@ struct MenuBarPopoverView: View {
                     }
                     Divider()
                     Toggle("Include Purgeable (Match Finder)", isOn: $model.menuBarIncludePurgeable)
+                    Divider()
+                    Button("Quit DiskPulse") { NSApp.terminate(nil) }
                 } label: {
                     Image(systemName: "slider.horizontal.3").font(.system(size: 12))
                 }

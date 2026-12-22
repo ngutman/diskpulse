@@ -57,6 +57,7 @@ struct DiskPulseApp: App {
     }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
         (model.source as? LiveDataSource)?.start()
     }
 
