@@ -43,40 +43,38 @@
 
 ## Features
 
-Most disk utilities only tell you **what is big right now**. DiskPulse starts with **What Changed** — continuously tracking your internal APFS container with `FSEvents`, `getattrlistbulk`, and same-user `libproc` so you can trace sudden storage spikes directly to a growing `Docker.raw`, Xcode `DerivedData`, git worktree, or cache.
-
 <table>
   <tr>
     <td width="50%" valign="top">
       <img src="docs/assets/explore-map-dark.png" alt="DiskPulse Explore Spatial Map" />
       <br />
-      <strong>Multi-Lens Snapshot Explorer</strong>
+      <strong>🗺️ Multi-Lens Snapshot Explorer</strong>
       <br />
-      <sub>Switch from <strong>What Changed</strong> to <strong>Explore</strong> anytime. Drill into your full snapshot by Purpose, Software, Location, Items, Cleanup tier, or APFS Volume across List, Spatial Map, and Disk Tree views with keyboard navigation.</sub>
+      <sub>Drill by Purpose, Software, Location, Cleanup, or APFS Volume across List, Spatial Map, and Disk Tree.</sub>
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/trends-dark.png" alt="DiskPulse Storage Trends" />
       <br />
-      <strong>Storage Trends &amp; Runway</strong>
+      <strong>📈 Trends, Spikes &amp; Runway</strong>
       <br />
-      <sub>Native Swift Charts history with surge and cleanup annotations, per-APFS-volume breakdown, and pace-based runway estimates backed by a coalesced local SQLite WAL database.</sub>
+      <sub>30-day Swift Charts history with surge/cleanup markers, volume breakdown, and pace-based runway.</sub>
     </td>
   </tr>
 </table>
 
 <table>
   <tr>
-    <td width="38%" align="center" valign="middle">
-      <img src="docs/assets/menubar-dark.png" width="270" alt="DiskPulse Menu Bar Popover" />
+    <td width="34%" align="center" valign="middle">
+      <img src="docs/assets/menubar-dark.png" width="230" alt="DiskPulse Menu Bar Popover" />
     </td>
-    <td width="62%" valign="middle">
-      <h3>Menu-Bar Glance &amp; Live Alerts</h3>
-      <ul>
-        <li><strong>Always-available free-space readout</strong> in the macOS menu bar with a live popover showing capacity split and Top 5 movers across <code>15m</code>, <code>2h</code>, <code>24h</code>, and <code>7d</code>.</li>
-        <li><strong>Spike-triggered process attribution</strong> via same-user <code>libproc</code> open-descriptor sampling with explicit confidence labels (<code>Observed open</code>, <code>Path owner</code>, <code>APFS telemetry</code>).</li>
-        <li><strong>Configurable alerts</strong> with hysteresis and snoozing for low free space, rapid burn-rate spikes, and custom path/software watchlists (e.g. <code>Docker.raw</code>, <code>DerivedData</code>).</li>
-        <li><strong>Read-only by default:</strong> safe handoffs only (<em>Reveal in Finder</em>, <em>Open Owning App</em>, <em>Copy Path</em>, <em>Copy Diagnostic Command</em>) — never deletes user files.</li>
-      </ul>
+    <td width="66%" valign="middle">
+      <h3>Menu-Bar Native · Zero Dock Clutter</h3>
+      <p>
+        🥧 <strong>Minimalist Sector Pie</strong> — Lives quietly in your menu bar (hidden from Dock by default) with live Top 5 movers across <code>15m / 2h / 24h / 7d</code>.<br /><br />
+        🎯 <strong>Process Attribution</strong> — Spike-triggered <code>libproc</code> checks flag active writers like <code>Docker</code> with explicit confidence badges.<br /><br />
+        🔔 <strong>Smart Alerts</strong> — Low free space, burn-rate spikes, and custom path watchlists with hysteresis and snooze.<br /><br />
+        🔒 <strong>Read-Only Handoffs</strong> — Reveal in Finder, open owning app, or copy diagnostic commands. Never deletes files.
+      </p>
     </td>
   </tr>
 </table>
@@ -87,22 +85,39 @@ Most disk utilities only tell you **what is big right now**. DiskPulse starts wi
 
 | Capability | DiskPulse | DaisyDisk | macOS Storage | CleanMyMac |
 | --- | :---: | :---: | :---: | :---: |
-| Tracks **what changed** over `15m / 2h / 24h / 7d` | **✓ Real-time** | ✗ Static scan | ✗ | ✗ |
-| Menu-bar free-space &amp; burn-rate alerts | **✓ Native** | ✗ | ✗ | Partial |
-| Honest APFS sparse, clone, hard-link &amp; zero cloud hydration | **✓ Explicit** | ✓ Good | Opaque "System Data" | Opaque |
-| 100% local, open-source, read-only by default | **✓ MIT** | Paid closed | Built-in | Subscription |
+| Real-time **What Changed** (`15m–7d`) | ✅ | ❌ | ❌ | ❌ |
+| Menu-bar radar &amp; burn-rate alerts | ✅ | ❌ | ❌ | 🟡 |
+| Honest APFS sparse, clones &amp; zero cloud hydration | ✅ | ✅ | ❌ | ❌ |
+| 100% local, open-source, read-only by default | ✅ MIT | 💲 Paid | 🍎 Built-in | 💲 Sub |
 
 ---
 
 ## APFS &amp; macOS Accounting
 
-| Guarantee | How DiskPulse Handles It |
-| --- | --- |
-| **Physical vs. Logical** | Measures physical allocated blocks (`ATTR_FILE_ALLOCSIZE` / `st_blocks * 512`) alongside logical ceiling for sparse files (`Docker.raw`, `.pvm`). |
-| **Zero Cloud Hydration** | Detects `SF_DATALESS` cloud placeholders from metadata only — never opens regular file contents. |
-| **Hard Links &amp; APFS Clones** | Deduplicates hard links by `(st_dev, st_ino)` and flags clone-heavy stores (`pnpm/store`, `~/.cache/uv`, Xcode) with signed shared-block overlap reporting. |
-| **Honest Coverage** | Unreadable `EACCES`/`EPERM` paths and permission shifts are surfaced transparently under **Coverage** instead of showing fake deletions or hiding inside "System Data". |
-| **Low-Impact SSD &amp; CPU** | `IOPOL_THROTTLE` + thermal backoff, paced single-threaded incremental scans, shallow direct-file checks on top-level roots, sparse deltas, and coalesced SQLite WAL writes. |
+<table>
+  <tbody>
+    <tr>
+      <td nowrap><strong>📦 Sparse Files</strong></td>
+      <td>Reports real allocated blocks (<code>ATTR_FILE_ALLOCSIZE</code>) alongside logical cap for <code>Docker.raw</code> and <code>.pvm</code> images.</td>
+    </tr>
+    <tr>
+      <td nowrap><strong>☁️ Cloud Files</strong></td>
+      <td>Detects <code>SF_DATALESS</code> placeholders from metadata only — <strong>0 bytes hydrated</strong>.</td>
+    </tr>
+    <tr>
+      <td nowrap><strong>🔗 Clones &amp; Links</strong></td>
+      <td>Deduplicates hard links by <code>(dev, ino)</code> and surfaces APFS shared-block overlap on <code>pnpm</code>, <code>uv</code>, and Xcode.</td>
+    </tr>
+    <tr>
+      <td nowrap><strong>🛡️ Coverage</strong></td>
+      <td>Tracks <code>EPERM</code> folders &amp; permission shifts transparently instead of showing fake deletions or hiding in "System Data".</td>
+    </tr>
+    <tr>
+      <td nowrap><strong>⚡ Low Impact</strong></td>
+      <td><code>IOPOL_THROTTLE</code>, paced single-thread incremental scans, sparse deltas, and coalesced SQLite WAL writes.</td>
+    </tr>
+  </tbody>
+</table>
 
 ---
 
@@ -151,7 +166,7 @@ DiskPulse works immediately without Full Disk Access — showing APFS container/
 <br />
 DiskPulse ships with an off-by-default diagnostics flight recorder for inspecting live memory footprint, CPU usage, scan timings, FSEvents batches, and SQLite write volume without adding extra disk writes:
 <ul>
-  <li>Press <code>⌘⌥D</code> (or open <strong>Coverage</strong> → toggle <strong>Developer diagnostics</strong>) to open the <strong>Diagnostics</strong> sheet and export path-redacted JSON telemetry.</li>
+  <li>Press <code>⌘⌥D</code> (or open <strong>Settings → Privacy &amp; Diagnostics</strong>) to open the <strong>Diagnostics</strong> sheet and export path-redacted JSON telemetry.</li>
   <li>Launch with <code>--diagnostics</code> to start with diagnostics enabled, or <code>--verbose-diagnostics</code> to stream redacted events to Console.app via <code>log stream --info --predicate 'subsystem == "com.diskpulse.app"'</code>.</li>
 </ul>
 </details>
