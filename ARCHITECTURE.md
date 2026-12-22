@@ -9,7 +9,7 @@ DiskPulse is a local-only, read-only-by-default macOS storage monitor and explor
 - **Low-impact SSD & CPU design:**
   - Parallel `getattrlistbulk` traversal throttled with `IOPOL_THROTTLE` and thermal-state backpressure.
   - Incremental `FSEvents` updates use shallow direct-file scans on protected top-level boundaries (`~`, `~/Library`, `~/projects`, `/System/Volumes/Data`, `/nix/store`) and adaptive per-target cooldowns for heavy directories.
-  - SQLite WAL persistence coalesces on-disk writes to 5-minute intervals (flushing immediately on full reconciliation, `>= 50 MB` shifts, or clean shutdown) with `PRAGMA temp_store=MEMORY`.
+  - In production, changed bucket history is normally written every five minutes or after a 500 MB shift in container usage. Current items are normally written hourly. Full reconciliation and clean shutdown flush both.
 - **Honest APFS & macOS accounting:**
   - Primary metric is physical allocated bytes (`ATTR_FILE_ALLOCSIZE` / `st_blocks * 512`), with logical bytes (`ATTR_FILE_DATALENGTH`) shown as secondary context for sparse files (`Docker.raw`, `.pvm`).
   - Hard links (`st_nlink > 1`) deduplicated by `(st_dev, st_ino)`.
@@ -18,6 +18,28 @@ DiskPulse is a local-only, read-only-by-default macOS storage monitor and explor
   - `EACCES`/`EPERM` directories are tracked in `CoverageReport.permissionLimitedPaths` (graceful degradation without Full Disk Access).
   - Unattributed gap between APFS container usage and readable folder totals is surfaced explicitly as `Data volume difference` (or signed `APFS shared-block overlap` when clones cause summed allocations to exceed physical container usage).
   - Process attribution combines structural path ownership with spike-triggered same-user `libproc` open-FD sampling, with explicit confidence levels (`observedOpen`, `pathOwner`, `volumeTelemetry`, `shortLivedUnknown`).
+
+## Full-scan scheduling and measurement
+
+### Work sharing and resource limits
+
+`FastFileScanner` reads metadata on utility-priority tasks. The initial worker count is half the active CPU count, rounded down and clamped to 2–6. The process soft limit for open files caps this further at one worker per 64 descriptors, with a minimum of one. For example, a 256-descriptor limit allows at most four workers. This heuristic leaves headroom for recursive walks and other app activity. Extremely deep trees or unrelated descriptor use can still exhaust the process limit.
+
+Each worker reuses a 128 KiB buffer and restores the thread’s I/O policy before suspending. A shared queue lets idle workers pick up child directories through depth seven. The scheduler counts pending directories, limits queued batches separately, and keeps top levels and partition boundaries eligible to split when the queue is busy. Workers walk deeper trees and opaque packages locally. Sibling jobs share one open directory descriptor. Parent bookkeeping retains only metadata once the jobs finish. Interrupted opens and metadata calls retry after checking cancellation.
+
+The coordinator keeps incremental scans serial. Protected boundaries with indexed descendants use a shallow scan of direct files. A recursive scan with zero detail depth also stays serial so all files share one inode budget.
+
+### Accounting across jobs
+
+The task-group consumer joins each directory after its last child finishes. A parent’s `· other` row contains only files that did not get a separate row. Where inode retention is enabled, top-level directories and top-level folders in each Data-volume home have independent budgets of 100,000 single-link inodes. Splitting a partition into jobs does not multiply its budget.
+
+After the walk, the scanner reconciles hard links across rows on the same device. It visits direct links in path order before links rolled up from small child folders. If removing duplicate charges puts a file or folder below the display threshold, the scanner rebuilds parent remainders from saved metadata, moving the corresponding inode records with the bytes. Logical size and file count still include every link. The regression fixtures compare serial and parallel row placement and ownership.
+
+### Reproducing measurements
+
+Run `./scripts/benchmark-scanner.sh` for one optimized scan of Data and, when present, Nix. Run `./scripts/benchmark-scanner.sh --warmup <revision>` to compare the scanner from a compatible Git revision with the working tree. Both builds use the current models, rules, and driver. The labeled warmup uses the baseline build. Exclude it when averaging the next four passes, which run in baseline/current/current/baseline order.
+
+Each root runs in a fresh process. The driver enables progress callbacks and inode retention, checks for duplicate paths, and verifies that row counts and byte totals add up. It reports elapsed seconds, user and system CPU seconds, peak resident memory in MiB, and aggregate coverage and ownership counts. CPU time is the sum of user and system time across threads. Compare both time and resource use under similar system load. Live files, permissions, and cache state can change between passes. The benchmark excludes the app UI, classification, and database writes.
 
 ## Visual Design System ("Tahoe Glass")
 Key UI decisions:
