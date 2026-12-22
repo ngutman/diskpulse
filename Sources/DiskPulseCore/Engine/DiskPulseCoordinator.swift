@@ -384,16 +384,66 @@ public actor DiskPulseCoordinator {
         excludedPaths: [String]? = nil,
         enableGitInspection: Bool? = nil
     ) {
-        if let incrementalInterval {
-            self.incrementalScanInterval = max(0, incrementalInterval)
+        if let incrementalInterval, incrementalInterval.isFinite {
+            self.incrementalScanInterval = min(3600, max(0, incrementalInterval))
+            if let id = session, incrementalWakeTask != nil, !pendingRoots.isEmpty {
+                incrementalWakeTask?.cancel()
+                incrementalWakeTask = nil
+                scheduleIncrementalWorker(session: id)
+            }
         }
         if let excludedPaths {
-            self.customExcludedPaths = excludedPaths
-                .map { (($0 as NSString).expandingTildeInPath as NSString).standardizingPath }
-                .filter { $0.hasPrefix("/") && $0 != "/" }
+            self.customExcludedPaths = Self.normalizeCustomExcludedPaths(excludedPaths)
         }
         if let enableGitInspection, ruleEngine is RuleEngine {
             self.ruleEngine = RuleEngine(enableGitContentInspection: enableGitInspection)
+        }
+    }
+
+    private static func normalizeCustomExcludedPaths(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        let dataPrefix = "/System/Volumes/Data"
+        let home = (NSHomeDirectory() as NSString).standardizingPath
+        for entry in raw {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
+                  trimmed.hasPrefix("/") || trimmed.hasPrefix("~/"),
+                  !trimmed.split(separator: "/").contains("..") else { continue }
+            let expanded = trimmed.hasPrefix("~/") ? home + "/" + String(trimmed.dropFirst(2)) : trimmed
+            var standardized = (expanded as NSString).standardizingPath
+            if standardized.count > 1 && standardized.hasSuffix("/") { standardized.removeLast() }
+            if standardized == dataPrefix { continue }
+            if standardized.hasPrefix(dataPrefix + "/") {
+                standardized = String(standardized.dropFirst(dataPrefix.count))
+            }
+            guard standardized.hasPrefix("/"), standardized != "/", standardized != dataPrefix else { continue }
+            if seen.insert(standardized).inserted {
+                result.append(standardized)
+            }
+        }
+        return result
+    }
+
+    private func isCustomExcluded(path: String, plain: String) -> Bool {
+        guard !customExcludedPaths.isEmpty else { return false }
+        var candidates = [plain, path]
+        if plain.hasPrefix("/private/") {
+            candidates.append(String(plain.dropFirst("/private".count)))
+        } else if plain.under("/var", "/tmp", "/etc") {
+            candidates.append("/private" + plain)
+        }
+        return customExcludedPaths.contains { excluded in
+            var variants = [excluded]
+            if excluded.hasPrefix("/private/") {
+                variants.append(String(excluded.dropFirst("/private".count)))
+            } else if excluded.under("/var", "/tmp", "/etc") {
+                variants.append("/private" + excluded)
+            }
+            return candidates.contains { candidate in
+                variants.contains { candidate.under($0) }
+            }
         }
     }
 
@@ -496,7 +546,7 @@ public actor DiskPulseCoordinator {
         let data = "/System/Volumes/Data"
         let plain = path.hasPrefix(data + "/") ? String(path.dropFirst(data.count)) : path
         if let ignoredDirectory, plain.under(ignoredDirectory) { return nil }
-        if customExcludedPaths.contains(where: { plain.under($0) || path.under($0) }) { return nil }
+        if isCustomExcluded(path: path, plain: plain) { return nil }
         if roots.contains(data), path != data,
            plain.under("/.fseventsd", "/.Spotlight-V100", "/Volumes", "/dev", "/System/Volumes") { return nil }
         var candidates = [path, plain]
@@ -561,7 +611,17 @@ public actor DiskPulseCoordinator {
                     let shallowOnly = !full && BurstCoalescer.isProtectedBoundary(target) && next.hasChildNodes(under: target)
                     let baseExcluded = FileScanOptions(rootPath: target).excludedPrefixes
                     let extraExcluded = customExcludedPaths.flatMap { p -> [String] in
-                        p.hasPrefix("/System/Volumes/Data/") ? [p] : [p, "/System/Volumes/Data" + p]
+                        var list = [p, "/System/Volumes/Data" + p]
+                        if p.hasPrefix("/private/") {
+                            let stripped = String(p.dropFirst("/private".count))
+                            list.append(stripped)
+                            list.append("/System/Volumes/Data" + stripped)
+                        } else if p.under("/var", "/tmp", "/etc") {
+                            let priv = "/private" + p
+                            list.append(priv)
+                            list.append("/System/Volumes/Data" + priv)
+                        }
+                        return list
                     }
                     var options = FileScanOptions(rootPath: target, volumeName: target.under("/nix") ? "Nix Store" : "Data",
                                                   maxDetailDepth: shallowOnly ? 0 : 12,

@@ -7,7 +7,11 @@ struct MenuBarLabel: View {
 
     private var freeBytes: Int64 {
         let snap = model.source.snapshot
-        return model.menuBarIncludePurgeable ? max(snap.strictFreeBytes, snap.availableImportantBytes) : snap.strictFreeBytes
+        let raw = model.menuBarIncludePurgeable
+            ? max(snap.strictFreeBytes, snap.availableImportantBytes)
+            : snap.strictFreeBytes
+        let ceiling = max(0, snap.capacityCeilingBytes)
+        return max(0, min(ceiling, raw))
     }
 
     private var usedFraction: Double {
@@ -25,7 +29,8 @@ struct MenuBarLabel: View {
         if lowAlert || (model.hasSnapshot && snap.capacityCeilingBytes > 0 && Double(freeBytes) / Double(snap.capacityCeilingBytes) < 0.10) {
             return .lowSpace
         }
-        let surgeThresholdBytes = Int64(max(0.5, model.menuBarSurgeThresholdGB) * 1_000_000_000)
+        let safeGB = model.menuBarSurgeThresholdGB.isFinite ? min(100.0, max(0.5, model.menuBarSurgeThresholdGB)) : 1.0
+        let surgeThresholdBytes = Int64((safeGB * 1_000_000_000).rounded())
         if growthBytes >= surgeThresholdBytes { return .surging }
         return .calm
     }
@@ -77,7 +82,9 @@ enum SectorPieIcon {
             let center = CGPoint(x: 8, y: 8)
             let outerR: CGFloat = 6.1
             let pieR: CGFloat = 4.65
-            let used = CGFloat(min(1, max(0.02, usedFraction)))
+            let safeUsed = usedFraction.isFinite ? usedFraction : 0
+            let safeGrowth = growthFraction.isFinite ? growthFraction : 0
+            let used = CGFloat(min(1, max(0.02, safeUsed)))
 
             let ringColor: NSColor
             let fillColor: NSColor
@@ -106,7 +113,7 @@ enum SectorPieIcon {
             let startAngle = CGFloat.pi / 2
             let totalSweep = used * .pi * 2
             let growthSweep: CGFloat = state == .surging
-                ? min(totalSweep * 0.45, max(0.28, CGFloat(growthFraction) * .pi * 2))
+                ? min(totalSweep * 0.45, max(0.28, CGFloat(min(1, max(0, safeGrowth))) * .pi * 2))
                 : 0
             let steadyEnd = startAngle - (totalSweep - growthSweep)
 
@@ -150,7 +157,7 @@ enum SectorPieIcon {
         ]
         let topSize = (top as NSString).size(withAttributes: topAttrs)
         let botSize = (bottom as NSString).size(withAttributes: botAttrs)
-        let width = ceil(max(topSize.width, botSize.width))
+        let width = max(1, ceil(max(topSize.width, botSize.width)))
         let img = NSImage(size: NSSize(width: width, height: 18), flipped: false) { _ in
             (top as NSString).draw(at: NSPoint(x: width - topSize.width, y: 8), withAttributes: topAttrs)
             (bottom as NSString).draw(at: NSPoint(x: width - botSize.width, y: 0), withAttributes: botAttrs)

@@ -91,6 +91,10 @@ enum ScanPacing: String, CaseIterable {
     }
     var defaultWindow: TimeWindow {
         didSet {
+            if !TimeWindow.toolbarWindows.contains(defaultWindow) {
+                defaultWindow = .h2
+                return
+            }
             UserDefaults.standard.set(defaultWindow.rawValue, forKey: Self.defaultWindowKey)
             window = defaultWindow
         }
@@ -102,7 +106,14 @@ enum ScanPacing: String, CaseIterable {
         didSet { UserDefaults.standard.set(menuBarIncludePurgeable, forKey: Self.menuBarIncludePurgeableKey) }
     }
     var menuBarSurgeThresholdGB: Double {
-        didSet { UserDefaults.standard.set(menuBarSurgeThresholdGB, forKey: Self.menuBarSurgeThresholdKey) }
+        didSet {
+            let clean = Self.sanitizeSurgeThresholdGB(menuBarSurgeThresholdGB)
+            if clean != menuBarSurgeThresholdGB {
+                menuBarSurgeThresholdGB = clean
+                return
+            }
+            UserDefaults.standard.set(clean, forKey: Self.menuBarSurgeThresholdKey)
+        }
     }
     var scanPacing: ScanPacing {
         didSet {
@@ -112,7 +123,12 @@ enum ScanPacing: String, CaseIterable {
     }
     var excludedPaths: [String] {
         didSet {
-            UserDefaults.standard.set(excludedPaths, forKey: Self.excludedPathsKey)
+            let clean = Self.sanitizeExcludedPaths(excludedPaths)
+            if clean != excludedPaths {
+                excludedPaths = clean
+                return
+            }
+            UserDefaults.standard.set(clean, forKey: Self.excludedPathsKey)
             syncMonitoringSettings()
         }
     }
@@ -139,11 +155,17 @@ enum ScanPacing: String, CaseIterable {
             UserDefaults.standard.set(diagnosticsEnabled, forKey: Self.diagnosticsEnabledKey)
             if !diagnosticsEnabled {
                 showingDiagnostics = false
-                Task { await source.setDiagnosticsLogging(false) }
+                syncDiagnosticsLogging(false)
             }
         }
     }
 
+    @ObservationIgnored private var monitoringSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var monitoringSyncDirty = false
+    @ObservationIgnored private var diagnosticsSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingDiagnosticsLogging: Bool?
+
+    static let validSurgeThresholdsGB: [Double] = [1.0, 2.0, 5.0]
     static let diagnosticsEnabledKey = "diskpulse.diagnostics.enabled"
     static let appearanceKey = "diskpulse.general.appearance"
     static let showInDockKey = "diskpulse.general.showInDock"
@@ -164,27 +186,89 @@ enum ScanPacing: String, CaseIterable {
         self.appearance = Appearance(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
         self.showInDock = defaults.bool(forKey: Self.showInDockKey)
         self.openDashboardOnLaunch = defaults.object(forKey: Self.openDashboardOnLaunchKey) as? Bool ?? true
-        let storedWindow = TimeWindow(rawValue: defaults.string(forKey: Self.defaultWindowKey) ?? "") ?? .h2
+        let candidateWindow = TimeWindow(rawValue: defaults.string(forKey: Self.defaultWindowKey) ?? "") ?? .h2
+        let storedWindow = TimeWindow.toolbarWindows.contains(candidateWindow) ? candidateWindow : .h2
         self.defaultWindow = storedWindow
         self.menuBarReadout = MenuBarReadout(rawValue: defaults.string(forKey: Self.menuBarReadoutKey) ?? "") ?? .iconOnly
         self.menuBarIncludePurgeable = defaults.bool(forKey: Self.menuBarIncludePurgeableKey)
-        let threshold = defaults.double(forKey: Self.menuBarSurgeThresholdKey)
-        self.menuBarSurgeThresholdGB = threshold > 0 ? threshold : 1.0
+        self.menuBarSurgeThresholdGB = Self.sanitizeSurgeThresholdGB(
+            defaults.double(forKey: Self.menuBarSurgeThresholdKey),
+            snapToPicker: true
+        )
         self.scanPacing = ScanPacing(rawValue: defaults.string(forKey: Self.scanPacingKey) ?? "") ?? .balanced
-        self.excludedPaths = defaults.stringArray(forKey: Self.excludedPathsKey) ?? []
+        self.excludedPaths = Self.sanitizeExcludedPaths(defaults.stringArray(forKey: Self.excludedPathsKey) ?? [])
         self.enableGitInspection = defaults.bool(forKey: Self.gitInspectionKey)
         self.redactExportsByDefault = defaults.object(forKey: Self.redactExportsKey) as? Bool ?? true
         self.diagnosticsEnabled = diagnosticsEnabled
             ?? (verboseFlag || CommandLine.arguments.contains("--diagnostics") || defaults.bool(forKey: Self.diagnosticsEnabledKey))
         source.reportWindow = storedWindow
         if verboseFlag {
-            Task { await source.setDiagnosticsLogging(true) }
+            syncDiagnosticsLogging(true)
         }
         syncMonitoringSettings()
     }
 
+    static func sanitizeSurgeThresholdGB(_ raw: Double, snapToPicker: Bool = false) -> Double {
+        guard raw.isFinite, raw > 0 else { return 1.0 }
+        let clamped = min(100.0, max(0.5, raw))
+        guard snapToPicker else { return clamped }
+        return validSurgeThresholdsGB.min(by: { abs($0 - clamped) < abs($1 - clamped) }) ?? 1.0
+    }
+
+    /// Validates and canonicalizes a user-supplied folder exclusion path.
+    /// Rejects relative paths, control characters, `..` traversal, foreign-user `~name` paths,
+    /// root `/`, `/System/Volumes/Data`, `/System`, `/Users`, and bare home `~`.
+    static func normalizeExcludedPath(_ raw: String, homeDirectory: String = NSHomeDirectory()) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+            return nil
+        }
+        guard trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") else { return nil }
+        let rawComponents = trimmed.split(separator: "/")
+        guard !rawComponents.contains("..") else { return nil }
+
+        let home = (homeDirectory as NSString).standardizingPath
+        let expanded: String
+        if trimmed.hasPrefix("~/") {
+            let suffix = String(trimmed.dropFirst(2))
+            expanded = home + "/" + suffix
+        } else {
+            expanded = trimmed
+        }
+        var standardized = (expanded as NSString).standardizingPath
+        if standardized.count > 1 && standardized.hasSuffix("/") {
+            standardized.removeLast()
+        }
+        let dataPrefix = "/System/Volumes/Data"
+        if standardized == dataPrefix { return nil }
+        if standardized.hasPrefix(dataPrefix + "/") {
+            standardized = String(standardized.dropFirst(dataPrefix.count))
+            if standardized.isEmpty { return nil }
+        }
+        let forbidden: Set<String> = ["/", "/System", "/Users", dataPrefix, home]
+        guard standardized.hasPrefix("/"), !forbidden.contains(standardized) else { return nil }
+        if standardized.hasPrefix(home + "/") {
+            return "~/" + String(standardized.dropFirst(home.count + 1))
+        }
+        return standardized
+    }
+
+    static func sanitizeExcludedPaths(_ raw: [String], homeDirectory: String = NSHomeDirectory()) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for entry in raw {
+            guard let normalized = normalizeExcludedPath(entry, homeDirectory: homeDirectory) else { continue }
+            if seen.insert(normalized).inserted {
+                result.append(normalized)
+            }
+        }
+        return result
+    }
+
     func applyDockPolicy() {
-        guard NSApp != nil else { return }
+        guard NSApp != nil,
+              ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         NSApp.setActivationPolicy(showInDock ? .regular : .accessory)
         if showInDock {
             NSApp.activate(ignoringOtherApps: true)
@@ -192,28 +276,48 @@ enum ScanPacing: String, CaseIterable {
     }
 
     func syncMonitoringSettings() {
-        let interval = scanPacing.intervalSeconds
-        let excluded = excludedPaths
-        let git = enableGitInspection
-        Task {
-            await source.applyMonitoringSettings(
-                incrementalInterval: interval,
-                excludedPaths: excluded,
-                enableGitInspection: git
-            )
+        monitoringSyncDirty = true
+        guard monitoringSyncTask == nil else { return }
+        monitoringSyncTask = Task { [weak self] in
+            while let self, self.monitoringSyncDirty {
+                self.monitoringSyncDirty = false
+                let interval = self.scanPacing.intervalSeconds
+                let excluded = self.excludedPaths
+                let git = self.enableGitInspection
+                await self.source.applyMonitoringSettings(
+                    incrementalInterval: interval,
+                    excludedPaths: excluded,
+                    enableGitInspection: git
+                )
+            }
+            self?.monitoringSyncTask = nil
         }
     }
 
-    func addExcludedPath(_ raw: String) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.hasPrefix("/") || trimmed.hasPrefix("~") else { return }
-        if !excludedPaths.contains(trimmed) {
-            excludedPaths.append(trimmed)
+    private func syncDiagnosticsLogging(_ enabled: Bool) {
+        pendingDiagnosticsLogging = enabled
+        guard diagnosticsSyncTask == nil else { return }
+        diagnosticsSyncTask = Task { [weak self] in
+            while let self, let desired = self.pendingDiagnosticsLogging {
+                self.pendingDiagnosticsLogging = nil
+                await self.source.setDiagnosticsLogging(desired)
+            }
+            self?.diagnosticsSyncTask = nil
         }
+    }
+
+    @discardableResult
+    func addExcludedPath(_ raw: String) -> Bool {
+        guard let normalized = Self.normalizeExcludedPath(raw) else { return false }
+        if !excludedPaths.contains(normalized) {
+            excludedPaths.append(normalized)
+        }
+        return true
     }
 
     func removeExcludedPath(_ path: String) {
-        excludedPaths.removeAll { $0 == path }
+        let normalized = Self.normalizeExcludedPath(path)
+        excludedPaths.removeAll { $0 == path || (normalized != nil && $0 == normalized) }
     }
 
     func toggleDiagnostics() {

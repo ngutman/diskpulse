@@ -24,12 +24,19 @@ struct SettingsView: View {
     @Bindable var model: AppViewModel
     @Environment(\.tahoe) private var t
     @Environment(\.openWindow) private var openWindow
-    @State private var tab: SettingsTab = .general
+    @State private var tab: SettingsTab
     @State private var launchAtLogin = false
     @State private var loginError: String?
     @State private var newExcludedPath = ""
+    @State private var excludedPathError: String?
     @State private var dbSizeText = "—"
     @State private var baselineResetNotice = false
+    @State private var baselineResetTask: Task<Void, Never>?
+
+    init(model: AppViewModel, initialTab: SettingsTab = .general) {
+        self.model = model
+        self._tab = State(initialValue: initialTab)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -238,9 +245,13 @@ struct SettingsView: View {
                         .font(.system(size: 11.5, design: .monospaced))
                         .padding(.horizontal, 8).frame(height: 28)
                         .panel(t.base, border: t.line, radius: 6)
+                        .onChange(of: newExcludedPath) { _, _ in excludedPathError = nil }
                         .onSubmit { commitExcludedPath() }
                     Button("Add") { commitExcludedPath() }.buttonStyle(GlassButton())
                     Button("Choose…") { chooseExcludedFolder() }.buttonStyle(GlassButton())
+                }
+                if let excludedPathError {
+                    Text(excludedPathError).font(.caption).foregroundStyle(t.warning)
                 }
                 if model.excludedPaths.isEmpty {
                     Text("No custom exclusions. Standard system pseudo-filesystems are already excluded.")
@@ -269,11 +280,13 @@ struct SettingsView: View {
                     }
                     Spacer()
                     Button(baselineResetNotice ? "Reset ✓" : "Reset Baseline") {
-                        Task {
+                        baselineResetTask?.cancel()
+                        baselineResetTask = Task {
                             await model.source.resetBaseline()
                             await refreshDatabaseSize()
                             baselineResetNotice = true
                             try? await Task.sleep(for: .seconds(1.5))
+                            guard !Task.isCancelled else { return }
                             baselineResetNotice = false
                         }
                     }.buttonStyle(GlassButton())
@@ -364,8 +377,14 @@ struct SettingsView: View {
     }
 
     private func commitExcludedPath() {
-        model.addExcludedPath(newExcludedPath)
-        newExcludedPath = ""
+        let trimmed = newExcludedPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if model.addExcludedPath(trimmed) {
+            newExcludedPath = ""
+            excludedPathError = nil
+        } else {
+            excludedPathError = "Enter a subfolder starting with / or ~/ (root and home cannot be excluded)."
+        }
     }
 
     private func chooseExcludedFolder() {
@@ -376,7 +395,11 @@ struct SettingsView: View {
         panel.title = "Choose folder to exclude from scanning"
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            model.addExcludedPath(url.path)
+            if model.addExcludedPath(url.path) {
+                excludedPathError = nil
+            } else {
+                excludedPathError = "Root and home folders cannot be excluded; pick a subfolder instead."
+            }
         }
     }
 
