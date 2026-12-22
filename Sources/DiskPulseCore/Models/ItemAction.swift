@@ -9,7 +9,7 @@ public enum ItemActionKind: String, Codable, Sendable {
     case openInTerminal
     case copyDiagnosticCommand
     case openStorageSettings
-    case stageForCleanup // Reserved for Phase 2 opt-in cleanup
+    case stageForCleanup // Legacy decoding only. Snapshot rows cannot authorize writes.
 }
 
 public struct ItemAction: Codable, Sendable, Identifiable, Hashable {
@@ -153,19 +153,7 @@ public struct DefaultItemActionProvider: ItemActionProviding {
             ))
         }
 
-        // 4. Phase-2 expansion slot: Stage for cleanup (disabled in read-only MVP)
-        let stageEnabled = mode == .cleanupEnabled && item.cleanup != .systemManaged && item.cleanup != .unclassified
-        result.append(ItemAction(
-            id: "stage-\(item.id)",
-            kind: .stageForCleanup,
-            title: mode == .readOnly ? "Stage clear (off)" : "Stage for Trash",
-            detail: mode == .readOnly ? "Read-only monitoring active. Cleanup queue unlocks in opt-in mode." : "Runs preflight checks before moving to Trash.",
-            payload: expandedPath,
-            isPrimary: false,
-            isEnabled: stageEnabled,
-            disabledReason: mode == .readOnly ? "Read-only mode active" : nil
-        ))
-
+        // Only a fresh CleanupSession can offer actions on individual files.
         return result
     }
 

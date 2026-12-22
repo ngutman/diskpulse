@@ -12,7 +12,7 @@
   <a href="https://github.com/ngutman/diskpulse/releases/latest"><img src="https://img.shields.io/github/v/release/ngutman/diskpulse?style=flat-square&color=3b82f6" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/macOS-14.0%2B-3b82f6?style=flat-square" alt="macOS 14.0+" />
   <img src="https://img.shields.io/badge/Swift-6%20%C2%B7%20Native-1f2937?style=flat-square" alt="Swift 6 Native" />
-  <img src="https://img.shields.io/badge/Privacy-100%25%20Local%20%C2%B7%20Read--Only-16a34a?style=flat-square" alt="100% Local Read-Only" />
+  <img src="https://img.shields.io/badge/Privacy-100%25%20Local%20%C2%B7%20Opt--in%20Cleanup-16a34a?style=flat-square" alt="100% Local · Opt-in cleanup" />
   <img src="https://img.shields.io/badge/Dependencies-Zero-334155?style=flat-square" alt="Zero Dependencies" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-475569?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -74,13 +74,23 @@
         🥧 <strong>Minimalist Sector Pie</strong> — Lives quietly in your menu bar (hidden from Dock by default) with live Top 5 movers across <code>15m / 2h / 24h / 7d</code>.<br /><br />
         🎯 <strong>Process Attribution</strong> — Spike-triggered <code>libproc</code> checks flag active writers like <code>Docker</code> with explicit confidence badges.<br /><br />
         🔔 <strong>Smart Alerts</strong> — Low free space, burn-rate spikes, and custom path watchlists with hysteresis and snooze.<br /><br />
-        🔒 <strong>Read-Only Handoffs</strong> — Reveal in Finder, open owning app, or copy diagnostic commands. Never deletes files.
+        🔒 <strong>Opt-in space cleanup</strong> — Select local files, review their paths and move them to Trash or confirm permanent deletion.
       </p>
     </td>
   </tr>
 </table>
 
 ---
+
+## Clean up space
+
+Click **Clean up** on the dashboard. Monitoring stays read-only. Cleanup lists individual local disk images and flat installer packages directly in Downloads, Homebrew bottle downloads and Xcode build activity logs. No files are preselected. Check the full paths in **Review cleanup** before continuing.
+
+- **Move to Trash** keeps the files on disk. Use **Put back** in the same session to restore them, or delete only this batch permanently. Closing the sheet ends in-app recovery. DiskPulse never empties your entire Trash.
+- **Delete permanently** bypasses Trash when used directly. This requires a separate confirmation and cannot be undone. The results show net free-space change across the APFS container. Snapshots, shared blocks and other disk activity can affect the reading.
+- If macOS denies access to a folder or Trash, the operation can fail. DiskPulse never switches from a failed move to permanent deletion. Files in use, changed targets, links and cloud placeholders are excluded or skipped.
+
+Try the workflow with synthetic data using `--demo`. Demo cleanup never touches your files.
 
 ## How It Compares
 
@@ -179,5 +189,5 @@ DiskPulse ships with an off-by-default diagnostics flight recorder for inspectin
 
 ## Architecture &amp; License
 
-- See [ARCHITECTURE.md](ARCHITECTURE.md) for the module layout, APFS accounting model, and Phase-2 cleanup expansion boundary (`ItemActionProvider` + `CleanupPreflight`).
+- See [ARCHITECTURE.md](ARCHITECTURE.md) for the module layout, APFS accounting model, and the opt-in cleanup boundary (`CleanupSession` + `CleanupExecutor`).
 - Released under the [MIT License](LICENSE).

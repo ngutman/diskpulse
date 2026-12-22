@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DiskPulse · Space cleanup prototype</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; font:13px/1.4 var(--font-sans,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif); color:var(--foreground,CanvasText); font-variant-numeric:tabular-nums }
+main { max-width:1000px; margin:auto }
+button { color:inherit; background:none; border:0; padding:0; font:inherit; cursor:pointer }
+button:disabled { opacity:.45; cursor:default }
+button:focus-visible { outline:2px solid var(--blue,#508eea); outline-offset:2px }
+svg { vertical-align:middle; flex-shrink:0 }
+h1,h2,p { margin:0 }
+h1 { font-size:23px; line-height:1.2; letter-spacing:-.65px }
+h2 { font-size:17px; letter-spacing:-.3px; line-height:1.25 }
+.flex,.btn,.icon,.way { display:flex; align-items:center; gap:8px }
+.spread { justify-content:space-between }
+.wrap { flex-wrap:wrap }
+.ways { display:flex; gap:4px; align-items:center; flex-wrap:wrap; margin:4px 0 12px; font-size:12px; font-weight:550 }
+.way { padding:6px 9px; border-radius:8px; gap:6px; color:inherit }
+.way i { font-weight:600; font-style:normal; font-size:11px; line-height:18px; width:18px; border-radius:50%; background:color-mix(in srgb,currentColor 9%,transparent) }
+.way:hover,.way[aria-pressed=true] { background:color-mix(in srgb,currentColor 8%,transparent) }
+.way[aria-pressed=true] i { color:white; background:#336fd3 }
+.reset { margin-left:auto }
+.window {
+  --base:#15161a; --chrome:#1b1d22; --panel:#1d1f24; --raised:#30333b; --ink:#f2f3f6;
+  --sub:#a9afbc; --muted:#979fb0; --blue:#85b6ff; --good:#55c99e; --growth:#f09b60;
+  --line:color-mix(in srgb,var(--ink) 12%,transparent); --tint:color-mix(in srgb,var(--blue) 12%,transparent);
+  --track:color-mix(in srgb,var(--ink) 7%,transparent); --edge:color-mix(in srgb,var(--blue) 38%,transparent);
+  color:var(--ink); background:var(--base); border:1px solid var(--line); border-radius:16px; overflow:hidden;
+  box-shadow:0 3px 10px #0001; color-scheme:dark;
+}
+.window.light { --base:#fafbfc; --chrome:#f1f3f6; --panel:#f1f3f6; --raised:white; --ink:#14171f; --sub:#535b69; --muted:#626b7a; --blue:#205dc0; --good:#147554; --growth:#ad5116; color-scheme:light }
+.titlebar,footer { background:var(--chrome); padding:12px 18px; color:var(--sub); font-size:12px }
+.titlebar { border-bottom:1px solid var(--line) }
+.titlebar strong { color:var(--ink); font-size:14px; letter-spacing:-.25px }
+.lights { display:flex; gap:6px; margin-right:7px }
+.lights i { width:11px; height:11px; border-radius:50%; background:#ff605b }
+.lights i:nth-child(2) { background:#ffbd44 }
+.lights i:last-child { background:#29c840 }
+.divider { height:15px; width:1px; background:var(--line); margin:0 4px }
+.icon { justify-content:center; width:26px; height:26px; border-radius:6px }
+.icon:hover,.row:hover { background:var(--track) }
+.overview { padding:19px 20px 16px; border-bottom:1px solid var(--line) }
+.free { font-size:16px; font-weight:650; letter-spacing:-.25px }
+small,.small { color:var(--sub); font-weight:400; font-size:12px; letter-spacing:normal }
+.bar { display:flex; gap:2px; height:14px; border-radius:5px; background:var(--track); margin:15px 0 10px; overflow:hidden }
+.bar i { border-radius:3px; background:var(--c) }
+.bar i.growing { background:repeating-linear-gradient(-55deg,#ffffff40 0 2px,transparent 2px 6px),var(--c) }
+.legend { font-size:11px; color:var(--sub); gap:6px 14px }
+.legend span { display:flex; gap:5px; align-items:center }
+.legend span:before { content:""; width:8px; height:8px; border-radius:2.5px; background:var(--c) }
+.split { display:grid; grid-template-columns:minmax(260px,.92fr) minmax(0,1.24fr); min-height:390px }
+.list { padding:16px 12px; display:flex; flex-direction:column; gap:3px }
+.listhead { margin:0 5px 8px; flex-wrap:wrap }
+.tabs { display:flex; padding:3px; background:var(--track); border-radius:8px }
+.tabs button { padding:4px 10px; color:var(--sub); font-size:12px; border-radius:6px; font-weight:550 }
+.tabs button[aria-pressed=true] { color:var(--ink); background:var(--raised); box-shadow:0 1px 3px #0002 }
+.label { text-transform:uppercase; color:var(--muted); font-weight:650; letter-spacing:.65px; font-size:10.5px }
+.row { display:flex; width:100%; align-items:center; gap:11px; text-align:left; border:1px solid transparent; border-radius:10px; padding:11px 9px }
+.row[aria-pressed=true] { background:var(--tint); border-color:var(--edge) }
+.row b,.row small { display:block }
+.row b { font-size:13px; font-weight:600; line-height:1.3 }
+.row small { font-size:11.5px; margin-top:3px }
+.size { margin-left:auto; white-space:nowrap; text-align:right; font-weight:600; font-size:12.5px }
+.tile { display:grid; place-items:center; flex-shrink:0; width:35px; height:35px; color:white; background:linear-gradient(150deg,var(--top),var(--bot)); border-radius:9px; box-shadow:inset 0 1px #ffffff50,inset 0 -1px #0002,0 1px 3px #0002 }
+.detail { border-left:1px solid var(--line); background:var(--panel); padding:20px; display:flex; gap:15px; flex-direction:column; min-width:0 }
+.detail .flex { gap:10px }
+.path { color:var(--sub); font:11px/1.55 var(--font-mono,ui-monospace,monospace); overflow-wrap:anywhere; user-select:all }
+.hint { padding:12px; background:var(--base); border:1px solid var(--line); border-radius:10px }
+.hint b { font-size:12.5px; display:flex; align-items:center; gap:6px }
+.hint p,.detail p { color:var(--sub); font-size:12.5px; line-height:1.5 }
+.hint p { margin-top:6px }
+.btn { background:var(--base); color:var(--ink); font-size:12px; font-weight:550; border:1px solid var(--line); justify-content:center; border-radius:8px; padding:8px 12px; min-height:34px }
+.btn:hover:enabled { filter:brightness(1.13); border-color:var(--edge) }
+.light .btn:hover:enabled { filter:brightness(.96) }
+.primary { background:#336fd3; color:white; border-color:#ffffff18 }
+.push { margin-top:auto }
+.text { color:var(--blue); font-weight:550; font-size:12px }
+.text:hover { text-decoration:underline }
+footer { border-top:1px solid var(--line); min-height:62px }
+footer b { color:var(--ink); font-size:13px }
+footer small { display:block; margin-top:2px }
+.note { font-size:12px; margin:12px 3px 4px; opacity:.8; line-height:1.55 }
+.scale { display:grid; grid-template-columns:55px 1fr 74px; gap:12px; align-items:center; font-size:12px; margin:12px 0 }
+.scale b { text-align:right }
+.scale span { background:var(--track); height:12px; border-radius:4px; overflow:hidden }
+.scale i { display:block; height:100%; border-radius:4px; background:var(--muted) }
+.scale+.scale i { background:var(--change) }
+@media(max-width:700px) {
+  .detail { padding:15px; gap:13px }
+  .row { gap:8px; padding:10px 7px }
+  .list { padding:13px 8px }
+  .legend { gap:6px 10px }
+  .way { padding:5px 7px }
+}
+@media(max-width:610px) {
+  .split { display:block }
+  .detail { border:0; border-top:1px solid var(--line) }
+  .ways { gap:2px }
+  .way { font-size:11.5px; padding:5px 6px }
+  .way i,.crumb,.lights,.wide { display:none }
+  .titlebar,footer { padding:10px 13px }
+  .overview,.results { padding:15px }
+  .overview>.flex:first-child { align-items:flex-start; flex-direction:column; gap:5px }
+  .free { font-size:13px }
+  h1 { font-size:20px }
+  .bar { margin:10px 0 }
+  .row { padding:8px }
+  .list { gap:1px }
+  footer { flex-wrap:wrap }
+  footer .btn { flex:auto }
+  .metric strong { font-size:16px }
+  .reset { margin-left:0 }
+}
+
+.window { --red:#ff8d87 }
+.window.light { --red:#ac302a }
+.danger { background:#bb3632; color:white; border-color:#ffffff20 }
+.file { display:flex; gap:10px; align-items:center; border-bottom:1px solid var(--line); padding:12px 0; line-height:1.4; cursor:pointer }
+.file input { margin:0; width:16px; height:16px; accent-color:#336fd3; flex:none }
+.file span { min-width:0; overflow-wrap:anywhere }
+.file small { display:block; margin-top:3px; font-size:11.5px }
+.file b { font-weight:550 }
+.file:last-child { border:0 }
+div.file { cursor:default }
+.file .size { flex:none }
+.selected { color:var(--blue); font-size:11.5px }
+.row .meter { margin-top:8px; height:4px; border-radius:5px; background:var(--track); display:block }
+.meter i { border-radius:inherit; display:block; height:100%; background:var(--blue) }
+.row .name { flex:1 }
+.flow { padding:20px; display:grid; gap:14px; max-width:720px; margin:auto }
+.flow .hint { background:var(--panel) }
+.flow .file { padding:11px 0 }
+.flow .file .path { display:block; margin-top:4px }
+.warning { color:var(--red) }
+.big { font-size:26px; font-weight:650; letter-spacing:-.6px }
+.summary { padding:12px 14px; background:var(--track); border-radius:10px }
+footer .buttons { margin-left:auto; flex-wrap:wrap; justify-content:flex-end }
+footer { flex-wrap:wrap }
+footer small { max-width:320px }
+.tag { color:var(--blue); padding:4px 7px; border-radius:6px; font-weight:550; font-size:11.5px; background:var(--tint) }
+@media(max-width:610px) {
+ .row .meter { display:none }
+ .flow { padding:14px }
+ .btn { padding-inline:9px }
+ footer .buttons { width:100% }
+}
+</style>
+</head>
+<body>
+<main>
+<nav class="ways" aria-label="Example scenarios" id="ways"></nav>
+<section class="window" id="app" aria-label="DiskPulse mock window"></section>
+<p class="note" id="note" aria-live="polite"></p>
+</main>
+<script>
+const glyphs = {
+  lock:'<rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3M12 14v3"/>',
+  shield:'<path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5z"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
+  moon:'<path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/>',
+  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>',
+  next:'<path d="m9 5 7 7-7 7"/>', back:'<path d="m15 5-7 7 7 7"/>',
+  add:'<path d="M5 12h14M12 5v14"/>', check:'<path d="m4 12 5 5L20 6"/>',
+  reset:'<path d="M4 9a8.5 8.5 0 1 1 0 6M4 3v6h6"/>',
+  out:'<path d="M8 16 19 5M8 5h11v11"/>',
+  list:'<rect x="5" y="4" width="14" height="17" rx="2"/><rect x="9" y="2" width="6" height="4" rx="1" fill="var(--chrome)"/><path d="M9 11h6m-6 5h6"/>',
+  cube:'<path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5v4"/>',
+  hammer:'<path d="m4 19 10-10 2 2L6 21a1.4 1.4 0 0 1-2-2ZM8 4q5-2 9 2l1 1 1-1 3 3-4 4-3-3 1-1-3-3q-2-2-5-2Z"/>',
+  branch:'<circle cx="6" cy="5" r="2.5"/><circle cx="18" cy="7" r="2.5"/><circle cx="6" cy="19" r="2.5"/><path d="M6 7.5v9m0 0c0-6 12-1 12-7"/>',
+  disk:'<path d="M3 14 6 4h12l3 10M6 14h12a3 3 0 0 1 3 3v1a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-1a3 3 0 0 1 3-3Z M7 17h.1M12 6v5m-2-2 2 2 2-2"/>',
+  box:'<path d="M4 8v12h16V8M3 4h18v4H3zM10 12h4"/>',
+  cloud:'<path d="M7 18a5 5 0 0 1-1-10 6.5 6.5 0 0 1 12 2 4 4 0 0 1 0 8Z"/>',
+  trash:'<path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/>'
+}
+function icon(name, size=15) {
+  return `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${glyphs[name]}</svg>`
+}
+const colors = {cube:['#a298ed','#6452c9'],hammer:['#69c2ff','#1a68d8'],branch:['#839ff3','#3b5eb7'],
+  disk:['#66c8be','#217e81'],box:['#82a8bb','#40687e'],lock:['#8994a5','#505b71'],cloud:['#77b7ff','#4563cd']}
+function tile(art) {
+  const [top,bot]=colors[art]
+  return `<span class="tile" style="--top:${top};--bot:${bot}">${icon(art,22)}</span>`
+}
+// Synthetic metadata only. All actions change this page's in-memory state.
+const groups = [
+  {art:'disk', title:'Downloaded installers', path:'~/Downloads',
+   note:'Keep installers you may need offline. Check the version before removing an older copy.'},
+  {art:'box', title:'Package downloads', path:'~/Library/Caches/Homebrew/downloads',
+   note:'These are cached downloads. Homebrew may download them again. Installed packages stay in place.'},
+  {art:'hammer', title:'Xcode build logs', path:'~/Library/Developer/Xcode/DerivedData/Studio-demo/Logs/Build',
+   note:'Deleting a log removes its build history. Source files, app archives and signing assets stay in place.'},
+  {art:'lock', title:'Protected items', note:'DiskPulse leaves these items alone. Their sizes are excluded from the cleanup total.'}
+]
+// Sizes use integer tenths of a decimal GB.
+const files = [
+  [0,'Studio-4.1.dmg',68,'7 months ago'],
+  [0,'Editor-2.0.dmg',42,'5 months ago'],
+  [0,'AudioTools-3.2.pkg',19,'3 months ago'],
+  [1,'a213fea4--llvm.bottle.tar.gz',21,'4 months ago'],
+  [1,'8ca716e5--qt.bottle.tar.gz',13,'2 months ago'],
+  [2,'905B2E1A-B8F2.xcactivitylog',8,'6 months ago'],
+  [2,'281A710F-8AE2.xcactivitylog',6,'3 months ago'],
+  [3,'Docker.raw',845,'Virtual disk with persistent data'],
+  [3,'Git worktrees',164,'May contain unpublished changes'],
+  [3,'macOS swap',112,'Managed by the system'],
+  [3,'Cloud archive',0,'Online only']
+].map(([group,name,size,detail],id)=>({group,name,size,detail,id}))
+const app=document.getElementById('app'), ways=document.getElementById('ways'), note=document.getElementById('note')
+const gb=n=>(n/10).toFixed(1)+' GB'
+const total=list=>list.reduce((n,f)=>n+f.size,0)
+const count=list=>list.length+' file'+(list.length===1?'':'s')
+const inGroup=i=>files.filter(f=>f.group===i)
+const filePath=f=>(groups[f.group].path+'/'+f.name).replaceAll('/','/<wbr>')
+const selected=()=>files.filter(f=>selection.has(f.id)&&f.group!==3)
+const eligible=()=>selected().filter(f=>!blocked.includes(f))
+const succeeded=()=>eligible().filter(f=>!failed.includes(f))
+const scenarios=['Choose files','Example selection','Changed file','Partial failure']
+let screen, group, selection, blocked, failed, inTrash, example, outcome
+function reset(i=0) {
+  example=i
+  group=0
+  selection=new Set(i?[0,1,3]:[])
+  blocked=[]
+  failed=[]
+  inTrash=false
+  screen='choose'
+  outcome=0
+  if(i>=2) review()
+}
+function review() {
+  blocked=example===2?selected().filter(f=>f.id===1):[]
+  screen='review'
+}
+function btn(action,label,style='',disabled=false) {
+  return `<button data-action="${action}" class="btn ${style}" ${disabled?'disabled':''}>${label}</button>`
+}
+function header(title,caption) {
+  const light=app.classList.contains('light')
+  const categories=[['Development',189,'#6b9be8'],['Containers & VMs',112,'#8c7fd6'],['Apps',103,'#4aa89a'],['System & caches',102,'#5f8699'],['Personal',86,'#c97a8e'],['AI & models',56,'#c69a5c'],['Other',32,'#687387']]
+  return `<div class="titlebar flex spread">
+    <div class="flex"><span class="lights"><i></i><i></i><i></i></span><strong>DiskPulse</strong>
+    <span class="divider"></span><span class="crumb">Explore ${icon('next',11)}</span> Cleanup</div>
+    <div class="flex"><span class="tag">Simulation</span><span class="divider"></span>
+    <button class="icon" data-action="theme" aria-label="Use ${light?'dark':'light'} mode">${icon(light?'moon':'sun',17)}</button></div></div>
+    <div class="overview"><div class="flex spread"><h1>${title}</h1>
+    ${screen==='result'?'':`<span class="free">320.0 GB free <small>of 1 TB</small></span>`}</div>
+    ${caption?`<p class="small" style="margin-top:7px">${caption}</p>`:`
+    <div class="bar" role="img" aria-label="680 GB used out of 1 TB">${categories.map(([,size,c],i)=>`<i class="${i<2?'growing':''}" style="--c:${c};flex:${size}"></i>`).join('')}<i style="flex:320"></i></div>
+    <div class="legend flex wrap">${categories.map(([name,size,c])=>`<span style="--c:${c}" title="${size} GB">${name}</span>`).join('')}</div>`}
+    </div>`
+}
+function foot(title,copy,actions) {
+  return `<footer class="flex spread"><div aria-live="polite"><b>${title}</b><small>${copy}</small></div><div class="flex buttons">${actions}</div></footer>`
+}
+function hint(title,copy,warn=false) {
+  return `<div class="hint"><b class="${warn?'warning':''}">${icon('shield',16)} ${title}</b><p>${copy}</p></div>`
+}
+function choose() {
+  const current=groups[group], members=inGroup(group), locked=group===3
+  const rows=groups.map((g,i)=>{
+    const list=inGroup(i), n=list.filter(f=>selection.has(f.id)).length
+    return `<button class="row" data-action="group:${i}" aria-pressed="${group===i}">
+      ${tile(g.art)}<span class="name"><b>${g.title}</b>
+      <small>${i===3?'Excluded':n?`<span class="selected">${n} of ${list.length} selected</span>`:count(list)}</small>
+      ${i===3?'':`<span class="meter"><i style="width:${100*total(list)/total(inGroup(0))}%"></i></span>`}</span>
+      <span class="size">${i===3?icon('lock'):gb(total(list))}</span></button>`
+  }).join('')
+  const list=members.map(f=>locked?`<div class="file">${icon('lock')}<span><b>${f.name}</b><small>${f.detail}</small></span><span class="size">${gb(f.size)}</span></div>`:
+    `<label class="file"><input type="checkbox" value="${f.id}" ${selection.has(f.id)?'checked':''}>
+      <span><b>${f.name}</b><small>Modified ${f.detail}</small></span><span class="size">${gb(f.size)}</span></label>`).join('')
+  return header('Space cleanup')+`<div class="split">
+    <section class="list"><div class="listhead flex spread"><span class="label">Categories</span><span class="label">On disk</span></div>
+    ${rows}<div class="push"></div><div class="small" style="padding:6px">Choose files, then review them before deleting permanently or moving to Trash.</div></section>
+    <section class="detail"><div><h2>${current.title}</h2>
+    ${locked?'':`<div class="path" style="margin-top:6px">${current.path.replaceAll('/','/<wbr>')}</div>`}</div>
+    <div>${list}</div>
+    <div class="push">${hint(locked?'Why these are protected':'Before you clean up',current.note)}</div></section></div>`+
+    foot(`${count(selected())} selected · ${gb(total(selected()))}`,'On-disk size. Actual space freed may vary.',
+      (selection.size?`<button class="text" data-action="clear">Clear</button>`:'')+btn('review','Review cleanup '+icon('next',12),'primary',!selection.size))
+}
+function manifest(list,status='',warn=false) {
+  if(!list.length) return ''
+  return `<div>${list.map(f=>`<div class="file">${icon(warn?'lock':inTrash?'trash':'check',16)}
+    <span><b>${f.name}</b>${status?`<small class="${warn?'warning':'selected'}">${status}</small>`:''}
+    <span class="path">${inTrash?'Original location · ':''}${filePath(f)}</span></span>
+    <span class="size">${gb(f.size)}</span></div>`).join('')}</div>`
+}
+function reviewScreen() {
+  const list=eligible()
+  return header('Review cleanup','Check the paths and choose how to remove the files marked ready.')+
+    `<section class="flow">
+    ${blocked.length?manifest(blocked,'Skipped · File changed since selection',true):''}
+    ${list.length?`<div class="flex spread"><span class="label">Ready to remove</span><b>${count(list)} · ${gb(total(list))}</b></div>
+    ${manifest(list)}
+    ${hint('Delete permanently','Remove the selected files now. This skips Trash and can’t be undone. APFS snapshots and shared blocks can reduce the space you get back.')}
+    ${hint('Move to Trash','Keep the option to restore these files. They still take up space until you permanently delete them.')}`:
+    hint('No files passed the check','Return to your selection to choose other files.')}
+    </section>`+
+    foot(blocked.length?count(blocked)+' skipped':'Nothing removed yet','',btn('edit','Back')+
+      (list.length?btn('trash',icon('trash')+' Move to Trash')+btn('confirm','Delete permanently…','primary'):''))
+}
+function trashScreen() {
+  return header('Moved to Trash','These files are still on your disk. You can restore them or remove them permanently here.')+
+    `<section class="flow"><div class="flex spread"><span class="label">This cleanup only</span><b>${count(eligible())} · ${gb(total(eligible()))}</b></div>
+    ${manifest(eligible())}
+    ${hint('Other Trash items stay untouched','DiskPulse can only remove the files it moved in this cleanup. It never empties your entire Trash.')}</section>`+
+    foot('0 GB freed by this move',blocked.length?count(blocked)+' skipped':'',btn('undo',icon('reset')+' Put back')+btn('leave','Leave in Trash')+btn('confirm','Delete permanently…','primary'))
+}
+function confirmation() {
+  const list=eligible()
+  return header(`Permanently delete ${count(list)}?`,inTrash?'Only these files will be deleted from Trash. Everything else in Trash stays there.':'These files will be deleted immediately, without going to Trash.')+
+    `<section class="flow">${manifest(list)}${hint('This can’t be undone',`You’ll lose these files permanently. Their on-disk size is ${gb(total(list))}. The increase in free space may be smaller.`,true)}</section>`+
+    foot(count(list)+' · '+gb(total(list)),blocked.length?count(blocked)+' excluded':'',btn('cancel','Cancel')+btn('delete',icon('trash')+' Delete '+count(list)+' permanently','danger'))
+}
+function results() {
+  const removed=succeeded()
+  // Illustrative APFS readings, chosen for small, medium and large demo batches.
+  const change=[total(removed)>=100?84:total(removed)>=20?15:4,0,-12][outcome]
+  const color=change>0?'var(--good)':change<0?'var(--growth)':'var(--muted)'
+  const label=change===0?'No change in free space':gb(Math.abs(change))+(change>0?' more free':' less free')
+  return header(removed.length?'Cleanup results':'No files deleted','Same APFS container · Sample readings before and after cleanup')+
+    `<section class="flow" style="--change:${color}">
+    <div class="summary"><div class="flex spread wrap"><span class="big" style="color:${color}">${label}</span>
+    <div class="tabs" aria-label="Example disk activity">${['More','Same','Less'].map((t,i)=>`<button data-action="outcome:${i}" aria-pressed="${i===outcome}">${t}</button>`).join('')}</div></div>
+    ${[['Before',3200],['After',3200+change]].map(([name,n])=>`<div class="scale">${name}<span><i style="width:${n/100}%"></i></span><b>${gb(n)}</b></div>`).join('')}
+    <p class="small">Free space reflects all disk activity. Snapshots, shared blocks and new writes can offset the change.</p></div>
+    ${manifest(failed,inTrash?'Couldn’t delete · Still in Trash':'Couldn’t delete · Permission changed',true)}
+    ${manifest(blocked,'Skipped · File changed since selection',true)}
+    ${manifest(removed,'Permanently deleted')}</section>`+
+    foot(count(removed)+' deleted · '+gb(total(removed))+' on disk before cleanup',count([...blocked,...failed])+' not deleted',btn('reset','Restart demo','primary'))
+}
+function finish() {
+  return header(screen==='undo'?'Files restored':'Files left in Trash',screen==='undo'?'All moved files are back in their original locations.':'These files remain in Trash and still take up space.')+
+    `<section class="flow">${manifest(eligible(),screen==='undo'?'Put back':'In Trash')}${manifest(blocked,'Skipped · Unchanged by DiskPulse',true)}</section>`+
+    foot('No files permanently deleted','',btn('reset','Restart demo','primary'))
+}
+function render() {
+  ways.innerHTML=scenarios.map((s,i)=>`<button class="way" data-action="sample:${i}" aria-pressed="${i===example}">${s}</button>`).join('')+
+    `<button class="way reset" data-action="reset" title="Reset prototype" aria-label="Reset prototype">${icon('reset',14)}<span class="wide">Reset</span></button>`
+  app.innerHTML=({choose,review:reviewScreen,trash:trashScreen,confirm:confirmation,result:results,undo:finish,leave:finish})[screen]()
+  note.textContent='Interactive mock · No real files are accessed. '+(example===3?'The package download encounters a permission error during permanent deletion.':'Use the examples above to try different cleanup scenarios.')
+}
+document.addEventListener('change', event=>{
+  const input=event.target
+  if(!input.matches('.file input')) return
+  const id=Number(input.value)
+  if(input.checked) selection.add(id)
+  else selection.delete(id)
+  render()
+  app.querySelector(`input[value="${id}"]`).focus({preventScroll:true})
+})
+document.addEventListener('click',event=>{
+  const control=event.target.closest('[data-action]')
+  if(!control) return
+  const key=control.dataset.action, [action,index]=key.split(':')
+  switch(action) {
+    case 'sample':reset(Number(index));break
+    case 'reset':reset();break
+    case 'theme':app.classList.toggle('light');break
+    case 'group':group=Number(index);break
+    case 'clear':selection.clear();break
+    case 'review':review();break
+    case 'edit':screen='choose';break
+    case 'trash':inTrash=true;screen='trash';break
+    case 'undo':inTrash=false;screen='undo';break
+    case 'leave':screen='leave';break
+    case 'confirm':screen='confirm';break
+    case 'cancel':screen=inTrash?'trash':'review';break
+    case 'delete':
+      if(event.detail>1) return
+      failed=example===3?eligible().filter(f=>f.id===3):[]
+      screen='result'
+      break
+    case 'outcome':outcome=Number(index);break
+  }
+  render()
+  const target=document.querySelector(`[data-action="${key}"]`)||app.querySelector('[data-action=cancel],.buttons button')||ways.querySelector('[aria-pressed=true]')
+  target.focus({preventScroll:true})
+})
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&screen==='confirm') app.querySelector('[data-action=cancel]').click()
+})
+reset()
+render()
+</script>
+</body>
+</html>

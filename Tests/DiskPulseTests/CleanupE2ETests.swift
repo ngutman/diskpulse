@@ -1,0 +1,215 @@
+#if DEBUG
+import XCTest
+import os
+@testable import DiskPulseCore
+@testable import DiskPulse
+
+/// Tiny, disposable files. Never use the user's Downloads or Trash, even on failure.
+@MainActor final class CleanupE2ETests: XCTestCase {
+    private let manager = FileManager.default
+    private func fixture() throws -> URL {
+        let home = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: home, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: home) }
+        for directory in ["Downloads", ".Trash"] {
+            try manager.createDirectory(at: home.appendingPathComponent(directory), withIntermediateDirectories: false)
+        }
+        return home
+    }
+
+    @discardableResult
+    private func write(_ home: URL, _ name: String, _ value: String = "fixture") throws -> URL {
+        let url = home.appendingPathComponent(name)
+        try Data(value.utf8).write(to: url)
+        return url
+    }
+
+    private func prepare(_ home: URL) async -> CleanupSession {
+        let session = CleanupSession(store: CleanupExecutor(fixtureHome: home.path))
+        await session.load()
+        for file in session.inventory.files { session.toggle(file.id) }
+        await session.review()
+        return session
+    }
+
+    func testConfirmedDeletionKeepsUnselectedAndSkipsReplacement() async throws {
+        let home = try fixture()
+        let first = try write(home, "Downloads/First.pkg")
+        let second = try write(home, "Downloads/Second.pkg")
+        let kept = try write(home, "Downloads/Keep.pkg")
+        let session = CleanupSession(store: CleanupExecutor(fixtureHome: home.path))
+        await session.load()
+        for file in session.inventory.files where file.name != "Keep.pkg" { session.toggle(file.id) }
+        await session.review()
+        XCTAssertEqual(session.ready.count, 2, "\(session.issues)")
+        await session.execute(.delete)
+        XCTAssertTrue(manager.fileExists(atPath: first.path))
+        session.confirmDeletion()
+        try manager.moveItem(at: second, to: home.appendingPathComponent("saved"))
+        try write(home, "Downloads/Second.pkg", "replacement")
+        await session.execute(.delete)
+        XCTAssertEqual(session.succeeded.map(\.name), ["First.pkg"], "\(session.issues)")
+        XCTAssertFalse(manager.fileExists(atPath: first.path))
+        XCTAssertEqual(try Data(contentsOf: second), Data("replacement".utf8))
+        XCTAssertEqual(try Data(contentsOf: kept), Data("fixture".utf8))
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: home.appendingPathComponent("Downloads").path).count, 2)
+    }
+
+    func testTrashRestoreAndScopedPermanentRemoval() async throws {
+        let home = try fixture()
+        let original = try write(home, "Downloads/Studio.dmg")
+        let unrelated = try write(home, ".Trash/Unrelated.pkg")
+        let trashed = home.appendingPathComponent(".Trash/Studio.dmg")
+        let session = await prepare(home)
+        await session.execute(.trash)
+        XCTAssertEqual(session.step, .trash, "\(session.issues)")
+        XCTAssertFalse(manager.fileExists(atPath: original.path))
+        XCTAssertTrue(manager.fileExists(atPath: trashed.path))
+        await session.execute(.restore)
+        XCTAssertEqual(try Data(contentsOf: original), Data("fixture".utf8))
+        let second = await prepare(home)
+        await second.execute(.trash)
+        second.confirmDeletion()
+        await second.execute(.deleteFromTrash)
+        XCTAssertEqual(second.succeeded.count, 1, "\(second.issues)")
+        XCTAssertFalse(manager.fileExists(atPath: trashed.path))
+        XCTAssertTrue(manager.fileExists(atPath: unrelated.path))
+    }
+
+    func testPutBackNeverOverwritesAndTrashReplacementSurvives() async throws {
+        let home = try fixture()
+        let original = try write(home, "Downloads/File.pkg")
+        let session = await prepare(home)
+        await session.execute(.trash)
+        try write(home, "Downloads/File.pkg", "new")
+        await session.execute(.restore)
+        XCTAssertEqual(session.issues.count, 1)
+        XCTAssertEqual(try Data(contentsOf: original), Data("new".utf8))
+        let trash = home.appendingPathComponent(".Trash/File.pkg")
+        XCTAssertEqual(try Data(contentsOf: trash), Data("fixture".utf8))
+        let next = await prepare(home)
+        await next.execute(.trash)
+        XCTAssertTrue(next.succeeded.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: original), Data("new".utf8))
+        try manager.moveItem(at: trash, to: home.appendingPathComponent("saved"))
+        let last = await prepare(home)
+        await last.execute(.trash)
+        last.confirmDeletion()
+        try manager.moveItem(at: trash, to: home.appendingPathComponent("saved2"))
+        try write(home, ".Trash/File.pkg", "another")
+        await last.execute(.deleteFromTrash)
+        XCTAssertTrue(last.succeeded.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: trash), Data("another".utf8))
+    }
+
+    func testReplacementBetweenFinalCheckAndMoveIsReturnedIntact() async throws {
+        let home = try fixture()
+        let target = try write(home, "Downloads/Installer.pkg")
+        let saved = home.appendingPathComponent("saved")
+        let store = CleanupExecutor(fixtureHome: home.path) {
+            try FileManager.default.moveItem(at: target, to: saved)
+            try Data("substitute".utf8).write(to: target)
+        }
+        let inventory = await store.discover()
+        let id = try XCTUnwrap(inventory.files.first?.id)
+        let issue = await store.check(id)
+        XCTAssertNil(issue)
+        let error = await store.perform(.delete, id: id)
+        XCTAssertTrue(error?.contains("changed during the move") == true, "\(error ?? "missing error")")
+        XCTAssertEqual(try Data(contentsOf: target), Data("substitute".utf8))
+        XCTAssertEqual(try Data(contentsOf: saved), Data("fixture".utf8))
+    }
+
+    func testParentRenamedDuringClaimRestoresThroughPinnedDirectory() async throws {
+        let home = try fixture()
+        try write(home, "Downloads/Original.pkg")
+        let source = home.appendingPathComponent("Downloads")
+        let saved = home.appendingPathComponent("saved")
+        let store = CleanupExecutor(fixtureHome: home.path) {
+            try FileManager.default.moveItem(at: source, to: saved)
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+            try Data("new".utf8).write(to: source.appendingPathComponent("Original.pkg"))
+        }
+        let inventory = await store.discover()
+        let id = try XCTUnwrap(inventory.files.first?.id)
+        let check = await store.check(id)
+        XCTAssertNil(check)
+        let issue = await store.perform(.delete, id: id)
+        XCTAssertNotNil(issue)
+        XCTAssertEqual(try Data(contentsOf: saved.appendingPathComponent("Original.pkg")), Data("fixture".utf8))
+        XCTAssertEqual(try Data(contentsOf: source.appendingPathComponent("Original.pkg")), Data("new".utf8))
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: saved.path), ["Original.pkg"])
+    }
+
+    #if compiler(>=6.4)
+    func testKernelRefusesDeletionIfOpenedAfterActivityCheck() async throws {
+        guard #available(macOS 27, *) else { throw XCTSkip("Requires kernel busy-file protection") }
+        let home = try fixture()
+        let target = try write(home, "Downloads/Busy.pkg")
+        let handle = OSAllocatedUnfairLock<FileHandle?>(initialState: nil)
+        let store = CleanupExecutor(fixtureHome: home.path) {
+            try handle.withLock { $0 = try FileHandle(forReadingFrom: target) }
+        }
+        let inventory = await store.discover()
+        let id = try XCTUnwrap(inventory.files.first?.id)
+        let check = await store.check(id)
+        XCTAssertNil(check)
+        let issue = await store.perform(.delete, id: id)
+        try handle.withLock { try $0?.close() }
+        XCTAssertNotNil(issue)
+        XCTAssertEqual(try Data(contentsOf: target), Data("fixture".utf8))
+    }
+    #endif
+
+    func testOnlyScopedPackageDownloadsAndBuildLogsAreDiscovered() async throws {
+        let home = try fixture()
+        let packages = CleanupCategory.packages.root
+        let builds = CleanupCategory.logs.root + "/Example-abc/Logs/Build"
+        for path in [packages, builds, "Downloads/subfolder"] {
+            try manager.createDirectory(at: home.appendingPathComponent(path), withIntermediateDirectories: true)
+        }
+        let package = try write(home, packages + "/" + String(repeating: "a", count: 64) + "--test.bottle.tar.gz")
+        let log = try write(home, builds + "/" + UUID().uuidString + ".xcactivitylog")
+        let protected = try write(home, builds + "/LogStoreManifest.plist")
+        let nested = try write(home, "Downloads/subfolder/Nested.pkg")
+        try write(home, packages + "/partial.tar.gz.incomplete")
+        let session = await prepare(home)
+        XCTAssertEqual(Set(session.ready.map(\.category)), [.packages, .logs])
+        session.confirmDeletion()
+        await session.execute(.delete)
+        XCTAssertFalse(manager.fileExists(atPath: package.path))
+        XCTAssertFalse(manager.fileExists(atPath: log.path))
+        XCTAssertTrue(manager.fileExists(atPath: protected.path))
+        XCTAssertTrue(manager.fileExists(atPath: nested.path))
+    }
+
+    func testLinksExclusionsOpenFilesAndSwappedParent() async throws {
+        let home = try fixture()
+        let other = try write(home, "personal")
+        try manager.createSymbolicLink(at: home.appendingPathComponent("Downloads/link.pkg"), withDestinationURL: other)
+        try manager.linkItem(at: other, to: home.appendingPathComponent("Downloads/hard.pkg"))
+        try write(home, "Downloads/Private.pkg")
+        let file = try write(home, "Downloads/Ready.pkg")
+        let store = CleanupExecutor(fixtureHome: home.path, exclusions: ["~/Downloads/private.pkg"])
+        let list = await store.discover()
+        XCTAssertEqual(list.files.map(\.name), ["Ready.pkg"])
+        let id = try XCTUnwrap(list.files.first?.id)
+        let denied = await store.perform(.delete, id: id)
+        XCTAssertNotNil(denied)
+        let handle = try FileHandle(forReadingFrom: file)
+        let busy = await store.check(id)
+        XCTAssertNotNil(busy)
+        try handle.close()
+        let issue = await store.check(id)
+        XCTAssertNil(issue)
+        let folder = home.appendingPathComponent("Downloads")
+        let saved = home.appendingPathComponent("old")
+        try manager.moveItem(at: folder, to: saved)
+        try manager.createSymbolicLink(at: folder, withDestinationURL: saved)
+        let error = await store.perform(.delete, id: id)
+        XCTAssertNotNil(error)
+        XCTAssertEqual(try Data(contentsOf: file), Data("fixture".utf8))
+        XCTAssertEqual(try Data(contentsOf: other), Data("fixture".utf8))
+    }
+}
+#endif

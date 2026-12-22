@@ -162,6 +162,13 @@ public actor APFSVolumeCollector: VolumeCollecting {
         }
     }
 
+    package static func attachedDiskImages() async -> [String]? {
+        guard let data = await run("/usr/bin/hdiutil", ["info", "-plist"]),
+              let images = try? plist(data)["images"] as? [Plist] else { return nil }
+        let paths = images.compactMap { $0["image-path"] as? String }
+        return paths.count == images.count ? paths : nil
+    }
+
     private static func run(_ path: String, _ arguments: [String]) async -> Data? {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {

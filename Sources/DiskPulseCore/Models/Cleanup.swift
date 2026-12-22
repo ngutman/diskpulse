@@ -1,0 +1,102 @@
+import Foundation
+
+package enum CleanupCategory: String, CaseIterable, Sendable {
+    case installers = "Downloaded installers"
+    case packages = "Package downloads"
+    case logs = "Xcode build logs"
+
+    package var root: String {
+        switch self {
+        case .installers: "Downloads"
+        case .packages: "Library/Caches/Homebrew/downloads"
+        case .logs: "Library/Developer/Xcode/DerivedData"
+        }
+    }
+
+    package static func safeName(_ name: String) -> Bool {
+        !name.isEmpty && !name.hasPrefix(".") && !name.contains("/") && !name.contains(":") &&
+        name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&
+        name.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) &&
+            !CharacterSet.illegalCharacters.contains($0) && !CharacterSet.newlines.contains($0) }
+    }
+
+    package func allows(_ name: String) -> Bool {
+        guard Self.safeName(name) else { return false }
+        switch self {
+        case .installers:
+            return name.lowercased().hasSuffix(".dmg") || name.lowercased().hasSuffix(".pkg")
+        case .packages:
+            return name.range(of: #"^[a-f0-9]{64}--[A-Za-z0-9_+.-]+\.bottle(?:\.[0-9]+)?\.tar\.gz$"#,
+                              options: .regularExpression) != nil
+        case .logs:
+            let suffix = ".xcactivitylog"
+            return name.hasSuffix(suffix) && UUID(uuidString: String(name.dropLast(suffix.count))) != nil
+        }
+    }
+}
+
+/// Opaque identity scoped to one picker. Display paths never authorize filesystem operations.
+package struct CleanupFile: Identifiable, Sendable, Equatable {
+    package let id: UUID
+    package let category: CleanupCategory
+    package let path: String
+    package let bytes: Int64
+    package let modified: Date
+    package var name: String { (path as NSString).lastPathComponent }
+
+    package init(category: CleanupCategory, path: String, bytes: Int64, modified: Date) {
+        self.id = UUID()
+        self.category = category
+        self.path = path
+        self.bytes = bytes
+        self.modified = modified
+    }
+
+    package static func total(_ files: [Self]) -> Int64 {
+        files.reduce(0) { $0 + min(max(0, $1.bytes), Int64.max - $0) }
+    }
+}
+
+package struct CleanupInventory: Sendable {
+    package var files: [CleanupFile]
+    package var notices: [String]
+    package init(files: [CleanupFile] = [], notices: [String] = []) {
+        self.files = files
+        self.notices = notices
+    }
+}
+
+package enum CleanupAction: Sendable {
+    case trash, restore, delete, deleteFromTrash
+    package var fromTrash: Bool { self == .restore || self == .deleteFromTrash }
+    package var permanent: Bool { self == .delete || self == .deleteFromTrash }
+}
+
+package protocol CleanupStore: Actor {
+    func discover() -> CleanupInventory
+    /// Records an approved identity only for the current review. Returns the reason when blocked.
+    func check(_ id: UUID) async -> String?
+    func perform(_ action: CleanupAction, id: UUID) async -> String?
+    func reading() async -> CleanupReading?
+}
+
+package struct CleanupReading: Sendable {
+    package let container: String
+    package let capacity: Int64
+    package let free: Int64
+    package let timestamp: Date
+
+    package init?(container: String, capacity: Int64, free: Int64, timestamp: Date = .now) {
+        guard !container.isEmpty, container != "statfs", capacity > 0, (0...capacity).contains(free) else { return nil }
+        self.container = container
+        self.capacity = capacity
+        self.free = free
+        self.timestamp = timestamp
+    }
+
+    package func change(since before: Self?) -> Int64? {
+        guard let before, container == before.container, capacity == before.capacity,
+              timestamp >= before.timestamp else { return nil }
+        return free - before.free
+    }
+}

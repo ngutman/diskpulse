@@ -122,6 +122,15 @@ private struct SettingsCommands: Commands {
         try save("05-explore-tree-dark", .explore, .tree)
         try save("06-trends-dark", .trends)
         try save("07-alerts-dark", .alerts)
+        let cleanup = CleanupSession(store: CleanupDemo())
+        if let first = cleanup.inventory.files.first { cleanup.toggle(first.id) }
+        for scheme in [ColorScheme.dark, .light] {
+            let name = scheme == .dark ? "09-cleanup-dark.png" : "10-cleanup-light.png"
+            try write(CleanupView(session: cleanup), size: CGSize(width: 768, height: 542),
+                      scheme: scheme, url: directory.appendingPathComponent(name))
+        }
+        try write(CleanupView(session: .demoConfirmation()), size: CGSize(width: 768, height: 542),
+                  scheme: .dark, url: directory.appendingPathComponent("11-cleanup-confirmation.png"))
         try write(MenuBarPopoverView(model: model), size: CGSize(width: 356, height: 430), scheme: .dark,
                   url: directory.appendingPathComponent("08-menubar-popover-dark.png"))
     }

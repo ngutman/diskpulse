@@ -1,0 +1,318 @@
+import Foundation
+import Darwin
+
+/// The only writer of selected user files. A fresh actor is created for each explicit cleanup session.
+package actor CleanupExecutor: CleanupStore {
+    private enum DirectoryError: Error { case missing }
+
+    private struct Blocked: Error {
+        let reason: String
+        init(_ reason: String) { self.reason = reason }
+    }
+
+    private struct Fingerprint: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let blocks: blkcnt_t
+        let modified, modifiedNS, born, bornNS: Int
+        let flags: UInt32
+        var changed, changedNS: Int
+
+        init(_ s: stat) throws {
+            guard s.st_mode & S_IFMT == S_IFREG, s.st_uid == geteuid(), s.st_nlink == 1,
+                  s.st_flags & UInt32(SF_DATALESS | UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND) == 0,
+                  s.st_size > 0, s.st_blocks > 0, s.st_blocks <= Int64.max / 512 else {
+                throw Blocked("Not a single local, writable file.")
+            }
+            device = s.st_dev
+            inode = s.st_ino
+            size = s.st_size
+            blocks = s.st_blocks
+            modified = s.st_mtimespec.tv_sec
+            modifiedNS = s.st_mtimespec.tv_nsec
+            born = s.st_birthtimespec.tv_sec
+            bornNS = s.st_birthtimespec.tv_nsec
+            flags = s.st_flags
+            changed = s.st_ctimespec.tv_sec
+            changedNS = s.st_ctimespec.tv_nsec
+        }
+
+        func matchesMove(_ other: Self) -> Bool {
+            var copy = self
+            // A move changes ctime. All other metadata must still match.
+            copy.changed = other.changed
+            copy.changedNS = other.changedNS
+            return copy == other
+        }
+    }
+
+    private final class Directory {
+        let fd: Int32
+        let path: String
+        let inode: ino_t
+        let device: dev_t
+
+        init(_ path: String, device: dev_t? = nil, inode: ino_t? = nil, relativeTo parent: Directory? = nil) throws {
+            let descriptor = openat(parent?.fd ?? AT_FDCWD, path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY)
+            guard descriptor >= 0 else {
+                if errno == ENOENT { throw DirectoryError.missing }
+                throw Blocked("Can’t access folder. Check privacy permissions.")
+            }
+            var s = stat()
+            guard fstat(descriptor, &s) == 0, s.st_uid == geteuid(), s.st_flags & UInt32(SF_DATALESS) == 0,
+                  device == nil || s.st_dev == device, inode == nil || s.st_ino == inode,
+                  parent == nil || s.st_mode & 0o077 == 0 else {
+                close(descriptor)
+                throw Blocked("Folder changed or belongs to a different volume or user.")
+            }
+            self.fd = descriptor
+            self.path = parent.map { $0.path + "/" + path } ?? path
+            self.inode = s.st_ino
+            self.device = s.st_dev
+        }
+
+        deinit { close(fd) }
+
+        var stillAtPath: Bool {
+            var s = stat()
+            return fstatat(AT_FDCWD, path, &s, AT_SYMLINK_NOFOLLOW_ANY) == 0 &&
+                s.st_ino == inode && s.st_dev == device
+        }
+
+        func file(_ name: String) throws -> Fingerprint {
+            var s = stat()
+            guard fstatat(fd, name, &s, AT_SYMLINK_NOFOLLOW) == 0, s.st_dev == device else {
+                throw Blocked("Missing or inaccessible file.")
+            }
+            return try Fingerprint(s)
+        }
+
+        func names(limit: Int) throws -> [String] {
+            let copy = dup(fd)
+            guard let stream = fdopendir(copy) else {
+                if copy >= 0 { close(copy) }
+                throw Blocked("Directory listing unavailable.")
+            }
+            defer { closedir(stream) }
+            var names = [String]()
+            while names.count <= limit {
+                errno = 0
+                guard let entry = readdir(stream) else {
+                    if errno != 0 { throw Blocked("Incomplete directory listing.") }
+                    break
+                }
+                let length = Int(entry.pointee.d_namlen)
+                let name = withUnsafeBytes(of: entry.pointee.d_name) { String(bytes: $0.prefix(length), encoding: .utf8) }
+                if let name, CleanupCategory.safeName(name) { names.append(name) }
+            }
+            return names
+        }
+    }
+
+    private struct Record {
+        let file: CleanupFile
+        let originalFolder: String
+        let originalParent: ino_t
+        var stamp: Fingerprint
+        var trashParent: ino_t?
+    }
+
+    private let home: String
+    private let exclusions: [String]
+    private var records = [UUID: Record]()
+    private var reviewed = Set<UUID>()
+    private let collector = APFSVolumeCollector()
+
+    package init(excludedPaths: [String]) {
+        home = NSHomeDirectory()
+        exclusions = excludedPaths
+    }
+
+    #if DEBUG
+    private var beforeClaim: (@Sendable () throws -> Void)?
+    /// Isolated fixtures use the same descriptor operations, including their own .Trash.
+    init(fixtureHome: String, exclusions: [String] = [], beforeClaim: (@Sendable () throws -> Void)? = nil) {
+        self.beforeClaim = beforeClaim
+        home = fixtureHome
+        self.exclusions = exclusions
+    }
+    #endif
+
+    private func excluded(_ path: String) -> Bool {
+        let full = path.lowercased()
+        return exclusions.contains {
+            let p = ($0.hasPrefix("~/") ? home + $0.dropFirst() : $0).lowercased()
+            return full == p || full.hasPrefix(p + "/")
+        }
+    }
+
+    package func discover() -> CleanupInventory {
+        records.removeAll()
+        reviewed.removeAll()
+        var result = CleanupInventory()
+        var data = stat()
+        guard lstat("/System/Volumes/Data", &data) == 0, let root = try? Directory(home, device: data.st_dev) else {
+            return CleanupInventory(notices: ["Cleanup requires a local home on the startup data volume."])
+        }
+        var remaining = 12_000
+        for category in CleanupCategory.allCases {
+            let path = home + "/" + category.root
+            guard !excluded(path) else {
+                result.notices.append(category.rawValue + " excluded in Settings.")
+                continue
+            }
+            do {
+                let base = try Directory(path, device: root.device)
+                var folders = [path]
+                if category == .logs {
+                    let names = try base.names(limit: 200)
+                    if names.count > 200 { result.notices.append("Showing up to 200 Xcode projects.") }
+                    folders = names.prefix(200).filter { $0.contains("-") }.map { path + "/" + $0 + "/Logs/Build" }
+                }
+                for folder in folders where !excluded(folder) {
+                    guard remaining > 0, !Task.isCancelled else { break }
+                    let parent: Directory
+                    do { parent = try Directory(folder, device: root.device) }
+                    catch DirectoryError.missing { continue }
+                    let names = try parent.names(limit: remaining)
+                    for name in names.prefix(remaining) where category.allows(name) {
+                        let full = folder + "/" + name
+                        guard !excluded(full), let stamp = try? parent.file(name) else { continue }
+                        let file = CleanupFile(category: category, path: "~" + full.dropFirst(home.count),
+                            bytes: stamp.blocks * 512, modified: Date(timeIntervalSince1970: Double(stamp.modified)))
+                        records[file.id] = Record(file: file, originalFolder: folder, originalParent: parent.inode, stamp: stamp)
+                        result.files.append(file)
+                    }
+                    remaining -= min(remaining, names.count)
+                }
+            } catch DirectoryError.missing {
+                continue
+            } catch { result.notices.append(category.rawValue + " could not be fully checked.") }
+        }
+        if remaining == 0 { result.notices.append("Listing limited to 12,000 entries.") }
+        result.files.sort { $0.bytes > $1.bytes }
+        return result
+    }
+
+    private func validate(_ record: Record) async throws -> Directory {
+        let stamp = record.stamp
+        let name = record.file.name
+        let path = record.trashParent == nil ? record.originalFolder : home + "/.Trash"
+        let full = path + "/" + name
+        guard !excluded(full) else { throw Blocked("Excluded in Settings.") }
+        if name.lowercased().hasSuffix(".dmg") {
+            guard let paths = await APFSVolumeCollector.attachedDiskImages() else {
+                throw Blocked("Couldn’t verify mounted disk images.")
+            }
+            for image in paths {
+                var s = stat()
+                if image == full || (lstat(image, &s) == 0 && s.st_dev == stamp.device && s.st_ino == stamp.inode) {
+                    throw Blocked("Eject the mounted image first.")
+                }
+            }
+        }
+        let dir = try Directory(path, device: stamp.device, inode: record.trashParent ?? record.originalParent)
+        guard try dir.file(name) == stamp else { throw Blocked("File changed since selection.") }
+        var pid: pid_t = 0
+        guard proc_listpidspath(UInt32(PROC_ALL_PIDS), 0, full, UInt32(PROC_LISTPIDSPATH_EXCLUDE_EVTONLY),
+                                &pid, Int32(MemoryLayout<pid_t>.size)) == 0 else {
+            throw Blocked("File in use or activity could not be checked.")
+        }
+        return dir
+    }
+
+    package func check(_ id: UUID) async -> String? {
+        guard let record = records[id], record.trashParent == nil else { return "Selection expired." }
+        reviewed.remove(id)
+        do {
+            _ = try await validate(record)
+            guard records[id]?.stamp == record.stamp else { return "Selection expired." }
+            reviewed.insert(id)
+            return nil
+        } catch { return (error as? Blocked)?.reason ?? "Check failed." }
+    }
+
+    package func perform(_ action: CleanupAction, id: UUID) async -> String? {
+        guard var record = records[id], action.fromTrash == (record.trashParent != nil),
+              reviewed.remove(id) != nil else { return "Review this file again." }
+        do {
+            let source = try await validate(record)
+            guard !Task.isCancelled, records[id]?.stamp == record.stamp else { return "Cancelled." }
+            let name = record.file.name
+            let pin = openat(source.fd, name, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+            guard pin >= 0 else { throw Blocked("Unable to verify the selected file.") }
+            defer { close(pin) }
+            var s = stat()
+            guard fstat(pin, &s) == 0, try Fingerprint(s) == record.stamp else { throw Blocked("File changed.") }
+            if action.permanent {
+                try permanentlyRemove(record, from: source)
+            } else {
+                guard !excluded(home + "/.Trash/" + name) else { throw Blocked("Trash excluded in Settings.") }
+                let destination = try Directory(action == .trash ? home + "/.Trash" : record.originalFolder,
+                    device: record.stamp.device, inode: action == .restore ? record.originalParent : nil)
+                record.stamp = try move(record, from: source, to: destination, as: name)
+                if action == .trash {
+                    record.trashParent = destination.inode
+                    records[id] = record
+                    reviewed.insert(id)
+                    return nil
+                }
+            }
+            records[id] = nil
+            return nil
+        } catch DirectoryError.missing {
+            return "Destination or original folder unavailable."
+        } catch { return (error as? Blocked)?.reason ?? "Operation failed." }
+    }
+
+    private func move(_ record: Record, from source: Directory, to destination: Directory,
+                      as target: String) throws -> Fingerprint {
+        let name = record.file.name
+        guard try source.file(name) == record.stamp else { throw Blocked("File changed.") }
+        #if DEBUG
+        try beforeClaim?()
+        #endif
+        guard renameatx_np(source.fd, name, destination.fd, target, UInt32(RENAME_EXCL)) == 0 else {
+            throw Blocked(errno == EEXIST ? "Destination already exists. Nothing overwritten." : "Move denied or unavailable.")
+        }
+        if source.stillAtPath, destination.stillAtPath,
+           let moved = try? destination.file(target), record.stamp.matchesMove(moved) { return moved }
+        // A replacement raced the move. Never delete it or overwrite a new entry during rollback.
+        try rollBack(source, name, destination, target)
+        throw Blocked("File changed during the move. Returned to its original folder.")
+    }
+
+    private func rollBack(_ source: Directory, _ name: String, _ destination: Directory, _ target: String) throws {
+        guard renameatx_np(destination.fd, target, source.fd, name, UInt32(RENAME_EXCL)) == 0 else {
+            throw Blocked("Couldn’t put back the file. Check \(destination.path)/\(target).")
+        }
+    }
+
+    private func permanentlyRemove(_ record: Record, from source: Directory) throws {
+        // Never delete by the original path. Claim the entry in a private, same-volume directory,
+        // then verify the captured object against the pinned identity before committing.
+        let folder = ".diskpulse-" + UUID().uuidString
+        guard mkdirat(source.fd, folder, 0o700) == 0 else { throw Blocked("Can’t create a private working folder.") }
+        defer { _ = unlinkat(source.fd, folder, AT_REMOVEDIR) }
+        let holding = try Directory(folder, device: source.device, relativeTo: source)
+        let name = record.file.name
+        let captured = try move(record, from: source, to: holding, as: name)
+        // On newer SDKs also ask the kernel to reject a file opened after the process check.
+        var flags: Int32 = 0
+        #if compiler(>=6.4)
+        if #available(macOS 27, *) { flags = AT_NODELETEBUSY }
+        #endif
+        guard let final = try? holding.file(name), final == captured,
+              unlinkat(holding.fd, name, flags) == 0 else {
+            try rollBack(source, name, holding, name)
+            throw Blocked("Deletion failed. File returned to its original folder.")
+        }
+    }
+
+    package func reading() async -> CleanupReading? {
+        guard let snapshot = try? await collector.collectContainerSnapshot() else { return nil }
+        return CleanupReading(container: snapshot.containerReference, capacity: snapshot.capacityCeilingBytes,
+                              free: snapshot.strictFreeBytes, timestamp: snapshot.timestamp)
+    }
+}

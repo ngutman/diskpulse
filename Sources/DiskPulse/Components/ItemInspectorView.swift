@@ -7,7 +7,6 @@ struct ItemInspectorView: View {
     var delta: Int64 = 0
     var group: StorageGroup?
     @Environment(\.tahoe) private var t
-    @State private var showPreflight = false
     @State private var feedback: String?
     private let provider = DefaultItemActionProvider()
 
@@ -135,21 +134,11 @@ struct ItemInspectorView: View {
             }
             HStack(spacing: 7) {
                 ForEach(actions.filter { $0.kind == .copyDiagnosticCommand }) { action in actionButton(action) }
-                Button { showPreflight = true } label: {
-                    Label("Stage clear (off)", systemImage: "lock")
-                        .font(.system(size: 11.5)).foregroundStyle(t.muted).padding(.horizontal, 9).padding(.vertical, 7)
-                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(t.muted.opacity(0.65), style: StrokeStyle(lineWidth: 0.8, dash: [4, 3])))
-                }
-                .buttonStyle(.plain).popover(isPresented: $showPreflight) {
-                    let result = provider.preflight(for: item, mode: model.source.monitoringMode,
-                                                    localSnapshotCount: model.source.coverage.localSnapshotCount)
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Cleanup is unavailable").font(.headline)
-                        ForEach(result.blockers, id: \.self) { blocker in
-                            Label(blocker.rawValue, systemImage: "lock").font(.callout)
-                        }
-                        Text(result.recommendedStrategy).foregroundStyle(.secondary)
-                    }.padding(16).frame(width: 310).fixedSize(horizontal: false, vertical: true)
+                if let category = CleanupCategory.allCases.first(where: {
+                    let root = "~/" + $0.root
+                    return item.path == root || item.path.hasPrefix(root + "/")
+                }) {
+                    Button("Clean up…") { model.openCleanup(category) }.buttonStyle(GlassButton())
                 }
             }
         }

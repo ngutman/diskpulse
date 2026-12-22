@@ -5,7 +5,7 @@ import XCTest
 
 // MARK: - Deterministic Seeded PRNG (Reproducible via FUZZ_SEED)
 
-private struct SeededRNG: Sendable {
+struct SeededRNG: Sendable {
     private var state: UInt64
 
     init(seed: UInt64) {
@@ -695,9 +695,8 @@ final class BombadilFuzzTests: XCTestCase {
             // Preflight & actions never crash and never enable stageForCleanup in read-only mode
             if let pick = filtered.first {
                 let actions = actionProvider.actions(for: pick, mode: .readOnly)
-                for act in actions where act.kind == .stageForCleanup {
-                    XCTAssertFalse(act.isEnabled, "stageForCleanup must remain disabled in readOnly mode")
-                }
+                XCTAssertFalse(actions.contains { $0.kind == .stageForCleanup })
+                XCTAssertFalse(actionProvider.actions(for: pick, mode: .cleanupEnabled).contains { $0.kind == .stageForCleanup })
                 let pre = actionProvider.preflight(for: pick, mode: .readOnly, localSnapshotCount: rng.nextInt(3))
                 XCTAssertTrue(pre.blockers.contains(.readOnlyModeActive))
             }

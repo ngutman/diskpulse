@@ -4,8 +4,8 @@ DiskPulse is a local-only, read-only-by-default macOS storage monitor and explor
 
 ## Core Product Guarantees
 - **100% local:** Zero outbound network calls, zero telemetry, zero path uploads.
-- **Read-only by default:** Only writes app state inside `~/Library/Application Support/DiskPulse/` (and user-chosen export destinations). Never deletes or modifies user files in MVP.
-- **Easy Phase-2 cleanup expansion:** Every item resolves through `ItemActionProvider` + `CleanupPreflight`. MVP exposes safe handoffs (`Reveal in Finder`, `Open Owning App`, `Copy Path`, `Copy Diagnostic Command`) and surfaces a visible read-only slot (`Stage clear (Read-Only)`) wired to preflight models so opt-in Trash/prune actions plug in cleanly later.
+- **Read-only monitoring by default.** Only the dedicated, opt-in cleanup sheet can request changes to selected files. Snapshot classifications, alerts, settings, diagnostics and background work grant no authority to remove a file.
+- **Session-scoped cleanup.** A live sheet creates one `CleanupExecutor`. Demo and screenshot views use a separate in-memory actor. See [In-app cleanup](#in-app-cleanup) for the operation boundary.
 - **Low-impact SSD & CPU design:**
   - Parallel `getattrlistbulk` traversal throttled with `IOPOL_THROTTLE` and thermal-state backpressure.
   - Incremental `FSEvents` updates use shallow direct-file scans on protected top-level boundaries (`~`, `~/Library`, `~/projects`, `/System/Volumes/Data`, `/nix/store`) and adaptive per-target cooldowns for heavy directories.
@@ -18,6 +18,16 @@ DiskPulse is a local-only, read-only-by-default macOS storage monitor and explor
   - `EACCES`/`EPERM` directories are tracked in `CoverageReport.permissionLimitedPaths` (graceful degradation without Full Disk Access).
   - Unattributed gap between APFS container usage and readable folder totals is surfaced explicitly as `Data volume difference` (or signed `APFS shared-block overlap` when clones cause summed allocations to exceed physical container usage).
   - Process attribution combines structural path ownership with spike-triggered same-user `libproc` open-FD sampling, with explicit confidence levels (`observedOpen`, `pathOwner`, `volumeTelemetry`, `shortLivedUnknown`).
+
+## In-app cleanup
+
+`CleanupSession` serializes the picker, preflight, confirmation, per-file execution and results on the main actor. Approval is specific to a selection and action. Stop prevents the next operation. Trash only acts on files from this session, with no automatic purge or scheduled retry. Monitoring keeps its existing FSEvents pacing. A fresh APFS measurement before and after permanent removal provides an independent, signed container delta.
+
+`CleanupExecutor` owns the file identities behind opaque IDs. It inspects direct children of Downloads and the Homebrew downloads cache, plus individual Xcode project build-log directories. Limits are 200 Xcode projects and 12,000 entries. Metadata checks exclude unsafe file types, placeholders, symlinks, hard links and device changes. Review and execution use fresh process checks and mounted-image metadata. These are point-in-time checks. The app cannot prevent every concurrent write or guarantee visibility into inaccessible processes.
+
+Moves use open directory descriptors and exclusive destinations. Permanent removal first claims the entry in a private sibling directory, checks the captured identity against the pinned file and only removes the verified entry there. A mismatch or failure triggers a non-overwriting return attempt. A collision leaves the file in place and reports its location. An abrupt process or system failure between the move and removal can leave a hidden `.diskpulse-<UUID>` folder beside the source. No startup task deletes these folders. An adversarial process with the same user privileges can interfere with the private directory.
+
+Run `swift test --filter Cleanup` for the in-memory state machine, seeded fuzzing (`FUZZ_SEED`) and isolated filesystem end-to-end tests. Only debug tests have the fixture initializer. The gate confines filesystem operations to the executor, runs cleanup under TSan and renders synthetic picker and confirmation views.
 
 ## Visual Design System ("Tahoe Glass")
 Key UI decisions:

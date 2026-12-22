@@ -147,6 +147,17 @@ enum ScanPacing: String, CaseIterable {
     var query = ""
     var selectedMover: String?
     var selectedGroup: String?
+    var cleanup: CleanupSession?
+
+    func openCleanup(_ category: CleanupCategory = .installers) {
+        guard cleanup == nil else { return }
+        if source is LiveDataSource {
+            cleanup = CleanupSession(store: CleanupExecutor(excludedPaths: excludedPaths), category: category)
+        } else {
+            cleanup = CleanupSession(store: CleanupDemo(), category: category)
+        }
+    }
+
     var showingCoverage = false
     var showingDiagnostics = false
     var diagnosticsEnabled: Bool {

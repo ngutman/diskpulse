@@ -31,6 +31,7 @@ struct DashboardView: View {
             footer
         }
         .monospacedDigit().foregroundStyle(t.ink).background(t.base)
+        .sheet(item: $model.cleanup) { CleanupView(session: $0) }
         .sheet(isPresented: $model.showingCoverage) { CoverageSheetView(model: model) }
         .sheet(isPresented: $model.showingDiagnostics) { DiagnosticsSheetView(model: model) }
         .alert("Export failed", isPresented: Binding(get: { exportError != nil }, set: { _ in exportError = nil })) {
@@ -49,6 +50,11 @@ struct DashboardView: View {
                 Choices(options: DashboardTab.allCases, selection: $model.tab, dot: active ? .alerts : nil) { $0.rawValue }
             }.fixedSize()
             Spacer(minLength: 4)
+            Button { model.openCleanup() } label: {
+                Label("Clean up", systemImage: "sparkles").font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(t.accent).padding(.horizontal, 9).padding(.vertical, 6)
+                    .panel(t.selected, border: t.accent.opacity(0.22))
+            }.help("Choose local files to remove…")
             Choices(options: TimeWindow.toolbarWindows, selection: $model.window, pills: true) { $0.rawValue }
             t.line.frame(width: 1, height: 16)
             Button { Task { await model.source.refreshNow() } } label: {
