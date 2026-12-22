@@ -198,6 +198,7 @@ final class EngineAndPersistenceTests: XCTestCase {
         }
         let active = try XCTUnwrap(evaluate(99, 0, []).first)
         XCTAssertTrue(active.isActive)
+        XCTAssertEqual(active.thresholdBytes, 100)
         XCTAssertTrue(evaluate(104, 1, [active]).isEmpty)
         let recovered = try XCTUnwrap(evaluate(105, 2, [active]).first)
         XCTAssertFalse(recovered.isActive)

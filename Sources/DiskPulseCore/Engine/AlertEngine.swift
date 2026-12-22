@@ -38,7 +38,8 @@ public final class AlertEngine: Sendable {
             let limit = ByteFormatting.decimalString(threshold)
             let window = rule.kind == .burnRateSpike ? " in \((rule.window ?? .h1).displayLabel)" : ""
             let detail = "\(active ? "Recovered" : "Triggered") at \(value)\(window) (threshold \(limit))."
-            return AlertEvent(ruleId: rule.id, triggeredAt: now, title: rule.title, detail: detail, observedBytes: bytes, isActive: !active)
+            return AlertEvent(ruleId: rule.id, triggeredAt: now, title: rule.title, detail: detail,
+                              observedBytes: bytes, isActive: !active, thresholdBytes: threshold)
         }
     }
 
