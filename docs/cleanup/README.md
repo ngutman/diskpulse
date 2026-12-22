@@ -60,6 +60,8 @@ Start with the installer path end to end. Package downloads and build logs are p
 
 Use a disposable guest and synthetic files for these checks. Record the guest OS, SIP and privacy settings. Never use a real Downloads folder or Trash for destructive tests.
 
+- Start with SIP enabled and an empty Full Disk Access list. Deny Downloads, verify that Review is disabled, then grant only Downloads. Queue a test installer and exercise Move to Trash. Check the exact destination in Finder. Verify restoration by checksum, then repeat with a new selection and explicit permanent deletion. Recheck the Full Disk Access list and neighboring checksums.
+
 - Queue a small installer in Explore, close and reopen the picker, then replace the queued file. Its replacement must stay unchecked.
 - Mount a test image and review it with another installer. The image must be blocked. Disable write access to the guest Trash, review again and check that Move to Trash is disabled. Restore permissions before continuing.
 - Put a different file of the same name in Trash. Move the installer to Trash, verify the displayed unique location, then put it back. The unrelated file must keep its checksum. The restored row must show its original location.

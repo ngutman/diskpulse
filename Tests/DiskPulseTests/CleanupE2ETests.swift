@@ -78,6 +78,7 @@ import os
         try manager.moveItem(at: home.appendingPathComponent(".Trash"), to: home.appendingPathComponent("elsewhere"))
         let session = await prepare(home)
         XCTAssertTrue(session.trashIssue?.contains("~/.Trash") == true)
+        XCTAssertFalse(session.trashIssue?.contains("Full Disk Access") == true)
         await session.execute(.trash)
         await session.execute(.delete)
         XCTAssertEqual(session.step, .review)
@@ -91,6 +92,121 @@ import os
         XCTAssertNil(session.operation)
         await session.execute(.trash)
         XCTAssertEqual(session.pendingTrash.count, 1)
+    }
+
+    func testTrashDoesNotNeedDirectoryListingForMoveOrRecovery() async throws {
+        let home = try fixture()
+        let trash = home.appendingPathComponent(".Trash")
+        let original = try write(home, "Downloads/File.pkg")
+        let neighbor = try write(home, ".Trash/File.pkg", "prior")
+        try manager.setAttributes([.posixPermissions: 0o300], ofItemAtPath: trash.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: trash.path) }
+        XCTAssertThrowsError(try manager.contentsOfDirectory(atPath: trash.path))
+        let session = await prepare(home)
+        XCTAssertNil(session.trashIssue)
+        await session.execute(.trash)
+        let moved = try XCTUnwrap(session.pendingTrash.first)
+        XCTAssertNotEqual(session.trashPaths[moved.id], "~/.Trash/File.pkg")
+        XCTAssertFalse(manager.fileExists(atPath: original.path))
+        await session.execute(.restore)
+        XCTAssertTrue(session.pendingTrash.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: original), Data("fixture".utf8))
+        XCTAssertEqual(try Data(contentsOf: neighbor), Data("prior".utf8))
+        let second = await prepare(home)
+        await second.execute(.trash)
+        second.confirmDeletion()
+        await second.execute(.deleteFromTrash)
+        XCTAssertEqual(second.succeeded.map(\.name), ["File.pkg"])
+        XCTAssertEqual(try Data(contentsOf: neighbor), Data("prior".utf8))
+    }
+
+    func testDelayedMetadataUpdateOnlyAllowedAfterOurTrashMove() async throws {
+        let home = try fixture()
+        let original = try write(home, "Downloads/File.pkg")
+        let trash = home.appendingPathComponent(".Trash/File.pkg")
+        let initial = await prepare(home)
+        XCTAssertEqual(setxattr(original.path, "com.diskpulse.test", "a", 1, 0, 0), 0)
+        initial.confirmDeletion()
+        await initial.execute(.delete)
+        XCTAssertTrue(initial.succeeded.isEmpty)
+        let session = await prepare(home)
+        await session.execute(.trash)
+        XCTAssertEqual(setxattr(trash.path, "com.diskpulse.test", "b", 1, 0, 0), 0)
+        await session.execute(.restore)
+        XCTAssertEqual(session.succeeded.map(\.name), ["File.pkg"])
+        XCTAssertEqual(try Data(contentsOf: original), Data("fixture".utf8))
+    }
+
+    private nonisolated static func rewriteKeepingSizeAndMtime(_ url: URL) throws {
+        var original = stat()
+        XCTAssertEqual(lstat(url.path, &original), 0)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.write(contentsOf: Data("edited!".utf8))
+        try handle.close()
+        var times = [original.st_atimespec, original.st_mtimespec]
+        XCTAssertEqual(utimensat(AT_FDCWD, url.path, &times, AT_SYMLINK_NOFOLLOW), 0)
+    }
+
+    func testWriteDuringClaimWithRestoredSizeAndMtimeBlocksDeletion() async throws {
+        let home = try fixture()
+        let original = try write(home, "Downloads/File.pkg")
+        let store = CleanupExecutor(fixtureHome: home.path) {
+            try Self.rewriteKeepingSizeAndMtime(original)
+        }
+        let session = CleanupSession(store: store)
+        await session.load()
+        session.toggle(try XCTUnwrap(session.inventory.files.first?.id))
+        await session.review()
+        session.confirmDeletion()
+        await session.execute(.delete)
+        XCTAssertTrue(session.succeeded.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: original), Data("edited!".utf8))
+    }
+
+    func testTrashWriteWithRestoredSizeAndMtimeBlocksDeletion() async throws {
+        let home = try fixture()
+        try write(home, "Downloads/File.pkg")
+        let trash = home.appendingPathComponent(".Trash/File.pkg")
+        let session = await prepare(home)
+        await session.execute(.trash)
+        session.confirmDeletion()
+        try Self.rewriteKeepingSizeAndMtime(trash)
+        await session.execute(.deleteFromTrash)
+        XCTAssertTrue(session.succeeded.isEmpty)
+        await session.recheckTrash()
+        XCTAssertTrue(session.ready.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: trash), Data("edited!".utf8))
+    }
+
+    func testTrashAccessRevokedAfterReviewDoesNotDeleteOrLeaveClaim() async throws {
+        let home = try fixture()
+        let trash = home.appendingPathComponent(".Trash")
+        let file = try write(home, "Downloads/Protected.pkg")
+        let session = await prepare(home)
+        XCTAssertNil(session.trashIssue)
+        try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: trash.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: trash.path) }
+        await session.execute(.trash)
+        XCTAssertEqual(session.issues.count, 1)
+        XCTAssertTrue(session.succeeded.isEmpty)
+        XCTAssertTrue(session.pendingTrash.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: file), Data("fixture".utf8))
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: file.deletingLastPathComponent().path), ["Protected.pkg"])
+        XCTAssertTrue(try manager.contentsOfDirectory(atPath: trash.path).isEmpty)
+    }
+
+    func testTrashLinkSwappedAfterReviewIsRejected() async throws {
+        let home = try fixture()
+        let original = try write(home, "Downloads/File.pkg")
+        let trash = home.appendingPathComponent(".Trash")
+        let elsewhere = home.appendingPathComponent("other")
+        let session = await prepare(home)
+        try manager.moveItem(at: trash, to: elsewhere)
+        try manager.createSymbolicLink(at: trash, withDestinationURL: elsewhere)
+        await session.execute(.trash)
+        XCTAssertTrue(session.succeeded.isEmpty)
+        XCTAssertTrue(try manager.contentsOfDirectory(atPath: elsewhere.path).isEmpty)
+        XCTAssertEqual(try Data(contentsOf: original), Data("fixture".utf8))
     }
 
     func testTrashCollisionDeletesOnlyDisambiguatedFile() async throws {

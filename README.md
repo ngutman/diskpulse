@@ -91,7 +91,7 @@ You can also open **Clean up** directly. It lists local disk images and flat ins
 - **Move to Trash** keeps the files on disk. Use **Put back** in the same session to restore them, or delete only this batch permanently. After closing the sheet, restore files manually by dragging them out of Trash in Finder. If a name already exists in Trash, DiskPulse uses a unique name and shows its location. Put back always requires the original name to be free. DiskPulse never empties your entire Trash.
 - If you stop a batch or a file cannot be restored or deleted from Trash, use **Review remaining…** before closing. DiskPulse rechecks unresolved files and requires a new confirmation for permanent deletion.
 - **Delete permanently** bypasses Trash when used directly. This requires a separate confirmation and cannot be undone. The results show net free-space change across the APFS container. Snapshots, shared blocks and other disk activity can affect the reading.
-- Review checks access to Trash. If it is unavailable, DiskPulse disables **Move to Trash** and explains how to check permissions. DiskPulse never switches from a failed move to permanent deletion. Files in use, changed targets, links and cloud placeholders are excluded or skipped.
+- Review checks whether DiskPulse can write to Trash without listing its contents. If it is unavailable, DiskPulse disables **Move to Trash** and explains how to check permissions. DiskPulse never switches from a failed move to permanent deletion. Files in use, changed targets, links and cloud placeholders are excluded or skipped.
 
 Try the workflow with synthetic data using `--demo`. Demo cleanup never touches your files.
 

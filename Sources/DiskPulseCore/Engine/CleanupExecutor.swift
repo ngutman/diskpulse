@@ -18,6 +18,8 @@ package actor CleanupExecutor: CleanupStore {
         let blocks: blkcnt_t
         let modified, modifiedNS, born, bornNS: Int
         let flags: UInt32
+        let mode: mode_t
+        let group: gid_t
         var changed, changedNS: Int
 
         init(_ s: stat) throws {
@@ -35,6 +37,8 @@ package actor CleanupExecutor: CleanupStore {
             born = s.st_birthtimespec.tv_sec
             bornNS = s.st_birthtimespec.tv_nsec
             flags = s.st_flags
+            mode = s.st_mode
+            group = s.st_gid
             changed = s.st_ctimespec.tv_sec
             changedNS = s.st_ctimespec.tv_nsec
         }
@@ -54,8 +58,11 @@ package actor CleanupExecutor: CleanupStore {
         let inode: ino_t
         let device: dev_t
 
-        init(_ path: String, device: dev_t? = nil, inode: ino_t? = nil, relativeTo parent: Directory? = nil) throws {
-            let descriptor = openat(parent?.fd ?? AT_FDCWD, path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY)
+        init(_ path: String, device: dev_t? = nil, inode: ino_t? = nil, relativeTo parent: Directory? = nil,
+             searchOnly: Bool = false) throws {
+            // Trash operations only address individual names. Never request a directory listing there.
+            let access = searchOnly ? O_SEARCH : O_RDONLY
+            let descriptor = openat(parent?.fd ?? AT_FDCWD, path, access | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY)
             guard descriptor >= 0 else {
                 if errno == ENOENT { throw DirectoryError.missing }
                 throw Blocked("Can’t access folder. Check privacy permissions.")
@@ -124,6 +131,7 @@ package actor CleanupExecutor: CleanupStore {
         var stamp: Fingerprint
         var trashParent: ino_t?
         var trashName: String?
+        var trashGeneration: UInt32?
         var currentName: String { trashName ?? file.name }
         var recoveryIssue: String?
     }
@@ -209,9 +217,9 @@ package actor CleanupExecutor: CleanupStore {
         guard !exclusions.contains(path) else { return "Trash is excluded in Settings." }
         var data = stat()
         guard lstat("/System/Volumes/Data", &data) == 0,
-              let directory = try? Directory(path, device: data.st_dev),
+              let directory = try? Directory(path, device: data.st_dev, searchOnly: true),
               faccessat(directory.fd, ".", W_OK | X_OK, 0) == 0 else {
-            return "DiskPulse can’t write to ~/.Trash. Check folder permissions and try again. If you change Full Disk Access, macOS may ask you to reopen DiskPulse."
+            return "DiskPulse can’t write to ~/.Trash. Check folder permissions and try again."
         }
         return nil
     }
@@ -297,7 +305,21 @@ package actor CleanupExecutor: CleanupStore {
         return paths
     }
 
-    private func validate(_ record: Record, review: Bool = false) async throws -> Directory {
+    // APFS increments this counter on data writes, even if size and mtime are restored.
+    // Ask for returned attributes so an unsupported counter is never treated as zero.
+    private static func writeGeneration(_ fd: Int32) -> UInt32? {
+        var request = attrlist()
+        request.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        request.commonattr = ATTR_CMN_RETURNED_ATTRS | UInt32(ATTR_CMN_GEN_COUNT)
+        // Packed response: length, attribute_set_t, generation.
+        var values = [UInt32](repeating: 0, count: 7)
+        let length = values.count * MemoryLayout<UInt32>.size
+        guard fgetattrlist(fd, &request, &values, length, UInt32(FSOPT_ATTR_CMN_EXTENDED)) == 0,
+              values[0] == length, values[1] & UInt32(ATTR_CMN_GEN_COUNT) != 0 else { return nil }
+        return values[6]
+    }
+
+    private func validate(_ record: Record, review: Bool = false) async throws -> (Directory, Fingerprint) {
         try Task.checkCancellation()
         if let issue = record.recoveryIssue { throw Blocked(issue) }
         let stamp = record.stamp
@@ -319,11 +341,33 @@ package actor CleanupExecutor: CleanupStore {
             }
         }
         try Task.checkCancellation()
-        let dir = try Directory(path, device: stamp.device, inode: record.trashParent ?? record.originalParent)
-        guard try dir.file(name) == stamp else { throw Blocked("File changed since selection.") }
+        let dir = try Directory(path, device: stamp.device, inode: record.trashParent ?? record.originalParent,
+                                searchOnly: record.trashParent != nil)
+        let fresh = try dir.file(name)
+        // macOS can update ctime asynchronously after a move into Trash. Only accept
+        // that difference for our own move, with the original write generation.
+        if record.trashParent != nil, record.trashGeneration != nil {
+            guard stamp.matchesMove(fresh) else { throw Blocked("File changed since selection.") }
+            if review { close(try verifiedPin(record, in: dir, matching: fresh).fd) }
+        } else if fresh != stamp {
+            throw Blocked("File changed since selection.")
+        }
         // The process walk is blocking. Independent reviews can run it off the store actor.
         try await Task.detached(priority: .userInitiated) { try Self.ensureIdle(full) }.value
-        return dir
+        return (dir, fresh)
+    }
+
+    private func verifiedPin(_ record: Record, in directory: Directory, matching stamp: Fingerprint) throws -> (fd: Int32, generation: UInt32?) {
+        let pin = openat(directory.fd, record.currentName, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard pin >= 0 else { throw Blocked("Unable to verify the selected file.") }
+        let generation = Self.writeGeneration(pin)
+        var info = stat()
+        guard record.trashGeneration == nil || record.trashGeneration == generation,
+              fstat(pin, &info) == 0, (try? Fingerprint(info)) == stamp else {
+            close(pin)
+            throw Blocked("File changed since selection.")
+        }
+        return (pin, generation)
     }
 
     private static func ensureIdle(_ path: String) throws {
@@ -350,29 +394,27 @@ package actor CleanupExecutor: CleanupStore {
         guard var record = records[id], action.fromTrash == (record.trashParent != nil),
               reviewed.remove(id) != nil else { return "Review this file again." }
         do {
-            let source = try await validate(record)
+            let (source, fresh) = try await validate(record)
             guard !Task.isCancelled, records[id]?.stamp == record.stamp else { return "Cancelled." }
-            let name = record.currentName
-            let pin = openat(source.fd, name, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
-            guard pin >= 0 else { throw Blocked("Unable to verify the selected file.") }
+            let (pin, generation) = try verifiedPin(record, in: source, matching: fresh)
             defer { close(pin) }
-            var s = stat()
-            guard fstat(pin, &s) == 0, try Fingerprint(s) == record.stamp else { throw Blocked("File changed.") }
+            record.stamp = fresh
+            let name = record.currentName
             if action.permanent {
-                try commit(record, from: source, operation: .remove)
+                try commit(record, from: source, pin: pin, generation: generation, operation: .remove)
             } else {
                 guard !exclusions.contains(home + "/.Trash/" + name) else { throw Blocked("Trash excluded in Settings.") }
                 let destination: Directory
                 if action == .trash {
-                    guard let trash = try? Directory(home + "/.Trash", device: record.stamp.device) else {
-                        throw Blocked("Can’t access ~/.Trash. Check Full Disk Access in System Settings.")
+                    guard let trash = try? Directory(home + "/.Trash", device: record.stamp.device, searchOnly: true) else {
+                        throw Blocked("Can’t access ~/.Trash. Check folder permissions and try again.")
                     }
                     destination = trash
                 } else {
                     destination = try Directory(record.originalFolder, device: record.stamp.device, inode: record.originalParent)
                 }
                 let target = try destinationName(record.file.name, in: destination, trash: action == .trash)
-                try commit(record, from: source, operation: .move(destination, target))
+                try commit(record, from: source, pin: pin, generation: generation, operation: .move(destination, target))
                 #if DEBUG
                 afterMove?()
                 #endif
@@ -386,6 +428,7 @@ package actor CleanupExecutor: CleanupStore {
                 }
                 record.stamp = moved
                 if action == .trash {
+                    record.trashGeneration = generation
                     record.trashParent = destination.inode
                     record.trashName = target
                     records[id] = record
@@ -422,7 +465,8 @@ package actor CleanupExecutor: CleanupStore {
 
     // Only a private claim can be rolled back. Verify it before publishing to
     // Downloads or Trash, or permanently removing the selected file.
-    private func commit(_ record: Record, from source: Directory, operation: Operation) throws {
+    private func commit(_ record: Record, from source: Directory, pin: Int32,
+                        generation: UInt32?, operation: Operation) throws {
         let name = record.currentName
         var paths = [record.file.path, source.path + "/" + name]
         if case .move(let destination, let target) = operation {
@@ -457,6 +501,9 @@ package actor CleanupExecutor: CleanupStore {
             if case .remove = operation { flags = removalFlags } else { flags = 0 }
             if flags == 0 { try Self.ensureIdle(holding.path + "/" + name) }
             let committed: Void? = try exclusions.allowing(paths) {
+                if let generation, Self.writeGeneration(pin) != generation {
+                    throw Blocked("File changed during the move.")
+                }
                 guard source.stillAtPath, holding.stillAtPath, (try? holding.file(name)) == captured else {
                     throw Blocked("File or folder changed during the move.")
                 }

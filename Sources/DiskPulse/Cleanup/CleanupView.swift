@@ -168,16 +168,7 @@ struct CleanupView: View {
                     guidance("Delete permanently", "Skip Trash and remove these files now. This can’t be undone. You’ll confirm the exact files next.")
                     if let issue = session.trashIssue {
                         guidance("Move to Trash unavailable", issue, warning: true)
-                        HStack {
-                            Button("Check again") { Task { await session.review() } }
-                            if issue.contains("Full Disk Access") {
-                                Button("Open Full Disk Access settings") {
-                                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                                        NSWorkspace.shared.open(url)
-                                    }
-                                }
-                            }
-                        }
+                        Button("Check again") { Task { await session.review() } }
                     } else {
                         guidance("Move to Trash", "You can put files back in this session. A duplicate name gets a unique suffix in Trash.")
                     }
