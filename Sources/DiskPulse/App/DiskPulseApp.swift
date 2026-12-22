@@ -31,16 +31,15 @@ struct DiskPulseApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 940, height: 720)
         .commands {
-            CommandMenu("Diagnostics") {
-                Button(model.diagnosticsEnabled ? "Disable Developer Diagnostics" : "Enable Developer Diagnostics") {
-                    model.toggleDiagnostics()
-                }.keyboardShortcut("d", modifiers: [.command, .option])
-                Button("Show Diagnostics…") {
-                    model.diagnosticsEnabled = true
-                    model.showingDiagnostics = true
-                }.keyboardShortcut("d", modifiers: [.command, .shift])
-            }
+            SettingsCommands(model: model)
         }
+
+        Window("DiskPulse Settings", id: "settings") {
+            SettingsView(model: model)
+                .preferredColorScheme(model.appearance.scheme)
+        }
+        .windowResizability(.contentSize)
+        .defaultSize(width: 540, height: 470)
 
         MenuBarExtra {
             MenuBarPopoverView(model: model).preferredColorScheme(model.appearance.scheme)
@@ -57,7 +56,14 @@ struct DiskPulseApp: App {
     }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        model.applyDockPolicy()
+        if !model.openDashboardOnLaunch && !CommandLine.arguments.contains("--demo") {
+            DispatchQueue.main.async {
+                for window in NSApp.windows where window.title == "DiskPulse" {
+                    window.orderOut(nil)
+                }
+            }
+        }
         (model.source as? LiveDataSource)?.start()
     }
 
@@ -69,6 +75,31 @@ struct DiskPulseApp: App {
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+}
+
+private struct SettingsCommands: Commands {
+    let model: AppViewModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button("Settings…") {
+                openWindow(id: "settings")
+                NSApp.activate(ignoringOtherApps: true)
+            }.keyboardShortcut(",", modifiers: .command)
+        }
+        CommandMenu("Diagnostics") {
+            Button(model.diagnosticsEnabled ? "Disable Developer Diagnostics" : "Enable Developer Diagnostics") {
+                model.toggleDiagnostics()
+            }.keyboardShortcut("d", modifiers: [.command, .option])
+            Button("Show Diagnostics…") {
+                model.diagnosticsEnabled = true
+                model.showingDiagnostics = true
+                openWindow(id: "dashboard")
+                NSApp.activate(ignoringOtherApps: true)
+            }.keyboardShortcut("d", modifiers: [.command, .shift])
+        }
     }
 }
 

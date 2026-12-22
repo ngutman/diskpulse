@@ -5,8 +5,8 @@ import UniformTypeIdentifiers
 struct DashboardView: View {
     @Bindable var model: AppViewModel
     @Environment(\.tahoe) private var t
+    @Environment(\.openWindow) private var openWindow
     @State private var exportError: String?
-    @State private var redact = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -68,6 +68,12 @@ struct DashboardView: View {
                         Button(style.rawValue) { model.appearance = style }
                     }
                 }
+            Button {
+                openWindow(id: "settings")
+                NSApp.activate(ignoringOtherApps: true)
+            } label: {
+                Image(systemName: "gearshape")
+            }.help("Settings (⌘,)")
         }
         .buttonStyle(.plain).font(.system(size: 14)).padding(.horizontal, 18)
         .frame(height: 53).background(t.chrome)
@@ -128,7 +134,7 @@ struct DashboardView: View {
                 }.buttonStyle(.plain).help("Open developer diagnostics (⌘⌥D)")
             }
             Menu {
-                Toggle("Redact personal paths", isOn: $redact)
+                Toggle("Redact personal paths", isOn: $model.redactExportsByDefault)
                 Divider()
                 Button("Markdown…") { export(.markdown) }
                 Button("JSON…") { export(.json) }
@@ -148,7 +154,7 @@ struct DashboardView: View {
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
             Task {
-                do { try await model.source.exportReport(format: format.rawValue, redactPersonalPaths: redact, to: url) }
+                do { try await model.source.exportReport(format: format.rawValue, redactPersonalPaths: model.redactExportsByDefault, to: url) }
                 catch { exportError = error.localizedDescription }
             }
         }

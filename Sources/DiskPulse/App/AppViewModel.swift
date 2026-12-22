@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 import DiskPulseCore
@@ -32,6 +33,7 @@ import DiskPulseCore
     func setDiagnosticsLogging(_ enabled: Bool) async
     func resetDiagnostics() async
     func exportDiagnostics(redactPersonalPaths: Bool, to url: URL) async throws
+    func applyMonitoringSettings(incrementalInterval: TimeInterval, excludedPaths: [String], enableGitInspection: Bool) async
 }
 
 enum DashboardTab: String, CaseIterable {
@@ -39,9 +41,23 @@ enum DashboardTab: String, CaseIterable {
 }
 
 enum MenuBarReadout: String, CaseIterable {
-    case compact = "Icon + Free"
     case iconOnly = "Icon Only"
+    case compact = "Icon + Free"
     case stacked = "Stacked 2-Line"
+}
+
+enum ScanPacing: String, CaseIterable {
+    case responsive = "Responsive (5s)"
+    case balanced = "Balanced (12s)"
+    case lowPower = "Low Power (30s)"
+
+    var intervalSeconds: TimeInterval {
+        switch self {
+        case .responsive: 5
+        case .balanced: 12
+        case .lowPower: 30
+        }
+    }
 }
 
 @MainActor @Observable final class AppViewModel {
@@ -61,12 +77,53 @@ enum MenuBarReadout: String, CaseIterable {
 
     var hasSnapshot: Bool { source.snapshot.capacityCeilingBytes > 0 }
 
-    var appearance: Appearance = .system
-    var menuBarReadout: MenuBarReadout = MenuBarReadout(rawValue: UserDefaults.standard.string(forKey: "diskpulse.menubar.readout") ?? "") ?? .iconOnly {
-        didSet { UserDefaults.standard.set(menuBarReadout.rawValue, forKey: "diskpulse.menubar.readout") }
+    var appearance: Appearance {
+        didSet { UserDefaults.standard.set(appearance.rawValue, forKey: Self.appearanceKey) }
     }
-    var menuBarIncludePurgeable: Bool = UserDefaults.standard.bool(forKey: "diskpulse.menubar.includePurgeable") {
-        didSet { UserDefaults.standard.set(menuBarIncludePurgeable, forKey: "diskpulse.menubar.includePurgeable") }
+    var showInDock: Bool {
+        didSet {
+            UserDefaults.standard.set(showInDock, forKey: Self.showInDockKey)
+            applyDockPolicy()
+        }
+    }
+    var openDashboardOnLaunch: Bool {
+        didSet { UserDefaults.standard.set(openDashboardOnLaunch, forKey: Self.openDashboardOnLaunchKey) }
+    }
+    var defaultWindow: TimeWindow {
+        didSet {
+            UserDefaults.standard.set(defaultWindow.rawValue, forKey: Self.defaultWindowKey)
+            window = defaultWindow
+        }
+    }
+    var menuBarReadout: MenuBarReadout {
+        didSet { UserDefaults.standard.set(menuBarReadout.rawValue, forKey: Self.menuBarReadoutKey) }
+    }
+    var menuBarIncludePurgeable: Bool {
+        didSet { UserDefaults.standard.set(menuBarIncludePurgeable, forKey: Self.menuBarIncludePurgeableKey) }
+    }
+    var menuBarSurgeThresholdGB: Double {
+        didSet { UserDefaults.standard.set(menuBarSurgeThresholdGB, forKey: Self.menuBarSurgeThresholdKey) }
+    }
+    var scanPacing: ScanPacing {
+        didSet {
+            UserDefaults.standard.set(scanPacing.rawValue, forKey: Self.scanPacingKey)
+            syncMonitoringSettings()
+        }
+    }
+    var excludedPaths: [String] {
+        didSet {
+            UserDefaults.standard.set(excludedPaths, forKey: Self.excludedPathsKey)
+            syncMonitoringSettings()
+        }
+    }
+    var enableGitInspection: Bool {
+        didSet {
+            UserDefaults.standard.set(enableGitInspection, forKey: Self.gitInspectionKey)
+            syncMonitoringSettings()
+        }
+    }
+    var redactExportsByDefault: Bool {
+        didSet { UserDefaults.standard.set(redactExportsByDefault, forKey: Self.redactExportsKey) }
     }
     var dimension: ExploreDimension = .purpose
     var mode: ExploreVisualMode = .list
@@ -88,15 +145,75 @@ enum MenuBarReadout: String, CaseIterable {
     }
 
     static let diagnosticsEnabledKey = "diskpulse.diagnostics.enabled"
+    static let appearanceKey = "diskpulse.general.appearance"
+    static let showInDockKey = "diskpulse.general.showInDock"
+    static let openDashboardOnLaunchKey = "diskpulse.general.openDashboardOnLaunch"
+    static let defaultWindowKey = "diskpulse.general.defaultWindow"
+    static let menuBarReadoutKey = "diskpulse.menubar.readout"
+    static let menuBarIncludePurgeableKey = "diskpulse.menubar.includePurgeable"
+    static let menuBarSurgeThresholdKey = "diskpulse.menubar.surgeThresholdGB"
+    static let scanPacingKey = "diskpulse.monitoring.pacing"
+    static let excludedPathsKey = "diskpulse.monitoring.excludedPaths"
+    static let gitInspectionKey = "diskpulse.monitoring.gitInspection"
+    static let redactExportsKey = "diskpulse.privacy.redactExports"
 
     init(source: any DiskPulseDataSource, diagnosticsEnabled: Bool? = nil) {
         self.source = source
+        let defaults = UserDefaults.standard
         let verboseFlag = CommandLine.arguments.contains("--verbose-diagnostics")
+        self.appearance = Appearance(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
+        self.showInDock = defaults.bool(forKey: Self.showInDockKey)
+        self.openDashboardOnLaunch = defaults.object(forKey: Self.openDashboardOnLaunchKey) as? Bool ?? true
+        let storedWindow = TimeWindow(rawValue: defaults.string(forKey: Self.defaultWindowKey) ?? "") ?? .h2
+        self.defaultWindow = storedWindow
+        self.menuBarReadout = MenuBarReadout(rawValue: defaults.string(forKey: Self.menuBarReadoutKey) ?? "") ?? .iconOnly
+        self.menuBarIncludePurgeable = defaults.bool(forKey: Self.menuBarIncludePurgeableKey)
+        let threshold = defaults.double(forKey: Self.menuBarSurgeThresholdKey)
+        self.menuBarSurgeThresholdGB = threshold > 0 ? threshold : 1.0
+        self.scanPacing = ScanPacing(rawValue: defaults.string(forKey: Self.scanPacingKey) ?? "") ?? .balanced
+        self.excludedPaths = defaults.stringArray(forKey: Self.excludedPathsKey) ?? []
+        self.enableGitInspection = defaults.bool(forKey: Self.gitInspectionKey)
+        self.redactExportsByDefault = defaults.object(forKey: Self.redactExportsKey) as? Bool ?? true
         self.diagnosticsEnabled = diagnosticsEnabled
-            ?? (verboseFlag || CommandLine.arguments.contains("--diagnostics") || UserDefaults.standard.bool(forKey: Self.diagnosticsEnabledKey))
+            ?? (verboseFlag || CommandLine.arguments.contains("--diagnostics") || defaults.bool(forKey: Self.diagnosticsEnabledKey))
+        source.reportWindow = storedWindow
         if verboseFlag {
             Task { await source.setDiagnosticsLogging(true) }
         }
+        syncMonitoringSettings()
+    }
+
+    func applyDockPolicy() {
+        guard NSApp != nil else { return }
+        NSApp.setActivationPolicy(showInDock ? .regular : .accessory)
+        if showInDock {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    func syncMonitoringSettings() {
+        let interval = scanPacing.intervalSeconds
+        let excluded = excludedPaths
+        let git = enableGitInspection
+        Task {
+            await source.applyMonitoringSettings(
+                incrementalInterval: interval,
+                excludedPaths: excluded,
+                enableGitInspection: git
+            )
+        }
+    }
+
+    func addExcludedPath(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.hasPrefix("/") || trimmed.hasPrefix("~") else { return }
+        if !excludedPaths.contains(trimmed) {
+            excludedPaths.append(trimmed)
+        }
+    }
+
+    func removeExcludedPath(_ path: String) {
+        excludedPaths.removeAll { $0 == path }
     }
 
     func toggleDiagnostics() {
@@ -467,4 +584,6 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
         let data = DiagnosticsRecorder.exportJSON(snapshot, redactPersonalPaths: redactPersonalPaths)
         try data.write(to: url, options: .atomic)
     }
+
+    func applyMonitoringSettings(incrementalInterval: TimeInterval, excludedPaths: [String], enableGitInspection: Bool) async {}
 }

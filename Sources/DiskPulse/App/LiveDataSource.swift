@@ -124,6 +124,14 @@ import UserNotifications
         guard !data.isEmpty else { throw CocoaError(.fileNoSuchFile) }
         try await Task.detached(priority: .userInitiated) { try data.write(to: url, options: .atomic) }.value
     }
+
+    func applyMonitoringSettings(incrementalInterval: TimeInterval, excludedPaths: [String], enableGitInspection: Bool) async {
+        await engine.value.updateMonitoringSettings(
+            incrementalInterval: incrementalInterval,
+            excludedPaths: excludedPaths,
+            enableGitInspection: enableGitInspection
+        )
+    }
 }
 
 @MainActor private final class AlertNotifications: NSObject, UNUserNotificationCenterDelegate {

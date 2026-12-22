@@ -222,4 +222,43 @@ final class LiveDataSourceTests: XCTestCase {
         XCTAssertFalse(model.diagnosticsEnabled)
         XCTAssertFalse(model.showingDiagnostics)
     }
+
+    @MainActor
+    func testSettingsDefaultsAndPersistence() {
+        let keys = [
+            AppViewModel.showInDockKey, AppViewModel.openDashboardOnLaunchKey,
+            AppViewModel.menuBarReadoutKey, AppViewModel.menuBarIncludePurgeableKey,
+            AppViewModel.menuBarSurgeThresholdKey, AppViewModel.scanPacingKey,
+            AppViewModel.excludedPathsKey, AppViewModel.gitInspectionKey,
+            AppViewModel.redactExportsKey, AppViewModel.appearanceKey, AppViewModel.defaultWindowKey
+        ]
+        for k in keys { UserDefaults.standard.removeObject(forKey: k) }
+        defer { for k in keys { UserDefaults.standard.removeObject(forKey: k) } }
+
+        let model = AppViewModel(source: DemoDataSource())
+        XCTAssertFalse(model.showInDock)
+        XCTAssertEqual(model.menuBarReadout, .iconOnly)
+        XCTAssertEqual(model.menuBarSurgeThresholdGB, 1.0)
+        XCTAssertEqual(model.scanPacing, .balanced)
+        XCTAssertTrue(model.redactExportsByDefault)
+
+        model.showInDock = true
+        model.menuBarReadout = .stacked
+        model.menuBarSurgeThresholdGB = 5.0
+        model.scanPacing = .lowPower
+        model.addExcludedPath("~/Library/Caches/Scratch")
+        model.addExcludedPath("relative/ignored")
+        XCTAssertEqual(model.excludedPaths, ["~/Library/Caches/Scratch"])
+
+        let reloaded = AppViewModel(source: DemoDataSource())
+        XCTAssertTrue(reloaded.showInDock)
+        XCTAssertEqual(reloaded.menuBarReadout, .stacked)
+        XCTAssertEqual(reloaded.menuBarSurgeThresholdGB, 5.0)
+        XCTAssertEqual(reloaded.scanPacing, .lowPower)
+        XCTAssertEqual(reloaded.excludedPaths, ["~/Library/Caches/Scratch"])
+
+        reloaded.removeExcludedPath("~/Library/Caches/Scratch")
+        XCTAssertTrue(reloaded.excludedPaths.isEmpty)
+        reloaded.showInDock = false
+    }
 }

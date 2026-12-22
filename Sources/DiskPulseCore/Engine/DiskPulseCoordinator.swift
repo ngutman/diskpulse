@@ -58,10 +58,11 @@ public actor DiskPulseCoordinator {
     private let scanner: any FileScanning
     private let watcher: any FileWatching
     private let processSampler: any ProcessSampling
-    private let ruleEngine: any RuleClassifying
+    private var ruleEngine: any RuleClassifying
     private let database: (any StoragePersisting)?
     private let alertEngine: AlertEngine
     private let roots: [String]
+    private var customExcludedPaths: [String] = []
     private let ignoredDirectory: String?
     private let databasePath: String?
     public let diagnostics: DiagnosticsRecorder
@@ -82,7 +83,7 @@ public actor DiskPulseCoordinator {
     private var lastDriftRescanAt: Date?
     private let driftRescanCooldown: TimeInterval
     private let persistenceInterval: TimeInterval
-    private let incrementalScanInterval: TimeInterval
+    private var incrementalScanInterval: TimeInterval
     private var lastIncrementalScanAt = Date.distantPast
     private var lastBucketPersistAt = Date.distantPast
     private var lastItemsPersistAt = Date.distantPast
@@ -378,6 +379,24 @@ public actor DiskPulseCoordinator {
         DiagnosticsRecorder.exportJSON(diagnosticsSnapshot(), redactPersonalPaths: redactPersonalPaths)
     }
 
+    public func updateMonitoringSettings(
+        incrementalInterval: TimeInterval? = nil,
+        excludedPaths: [String]? = nil,
+        enableGitInspection: Bool? = nil
+    ) {
+        if let incrementalInterval {
+            self.incrementalScanInterval = max(0, incrementalInterval)
+        }
+        if let excludedPaths {
+            self.customExcludedPaths = excludedPaths
+                .map { (($0 as NSString).expandingTildeInPath as NSString).standardizingPath }
+                .filter { $0.hasPrefix("/") && $0 != "/" }
+        }
+        if let enableGitInspection, ruleEngine is RuleEngine {
+            self.ruleEngine = RuleEngine(enableGitContentInspection: enableGitInspection)
+        }
+    }
+
     @discardableResult
     private func stored<T>(_ operation: (any StoragePersisting) throws -> T) -> T? {
         guard let database else { return nil }
@@ -477,6 +496,7 @@ public actor DiskPulseCoordinator {
         let data = "/System/Volumes/Data"
         let plain = path.hasPrefix(data + "/") ? String(path.dropFirst(data.count)) : path
         if let ignoredDirectory, plain.under(ignoredDirectory) { return nil }
+        if customExcludedPaths.contains(where: { plain.under($0) || path.under($0) }) { return nil }
         if roots.contains(data), path != data,
            plain.under("/.fseventsd", "/.Spotlight-V100", "/Volumes", "/dev", "/System/Volumes") { return nil }
         var candidates = [path, plain]
@@ -539,8 +559,14 @@ public actor DiskPulseCoordinator {
                     try Task.checkCancellation()
                     guard let root = roots.first(where: { $0 == "/" || target.under($0) }) else { continue }
                     let shallowOnly = !full && BurstCoalescer.isProtectedBoundary(target) && next.hasChildNodes(under: target)
+                    let baseExcluded = FileScanOptions(rootPath: target).excludedPrefixes
+                    let extraExcluded = customExcludedPaths.flatMap { p -> [String] in
+                        p.hasPrefix("/System/Volumes/Data/") ? [p] : [p, "/System/Volumes/Data" + p]
+                    }
                     var options = FileScanOptions(rootPath: target, volumeName: target.under("/nix") ? "Nix Store" : "Data",
-                                                  maxDetailDepth: shallowOnly ? 0 : 12, throttleIO: true,
+                                                  maxDetailDepth: shallowOnly ? 0 : 12,
+                                                  excludedPrefixes: baseExcluded + extraExcluded,
+                                                  throttleIO: true,
                                                   expectedRootDevice: full ? nil : index.devices[root])
                     options.retainInodes = !shallowOnly
                     options.shallowDirectFilesOnly = shallowOnly

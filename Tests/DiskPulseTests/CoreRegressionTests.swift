@@ -661,4 +661,28 @@ final class CoreRegressionTests: XCTestCase {
         XCTAssertFalse((afterReset?.trendPointsByWindow[.d30] ?? []).isEmpty, "Reset baseline must preserve volume trend history")
         await coordinator.stop()
     }
+
+    func testUpdateMonitoringSettingsExcludesCustomPaths() async throws {
+        let root = try temporaryDirectory()
+        let keepDir = root.appendingPathComponent("keep")
+        let skipDir = root.appendingPathComponent("skip")
+        try FileManager.default.createDirectory(at: keepDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: skipDir, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 4096).write(to: keepDir.appendingPathComponent("a.bin"))
+        try Data(repeating: 2, count: 4096).write(to: skipDir.appendingPathComponent("b.bin"))
+
+        let coordinator = DiskPulseCoordinator(
+            database: try StorageDatabase(path: ":memory:"),
+            scanRoots: [root.path]
+        )
+        await coordinator.updateMonitoringSettings(excludedPaths: [skipDir.path])
+        await coordinator.start()
+        for _ in 0..<200 {
+            if let s = await coordinator.currentState, !s.isScanning, s.lastSuccessfulScanAt != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let paths = (await coordinator.currentState?.items ?? []).map(\.path)
+        XCTAssertFalse(paths.contains { $0.hasPrefix(skipDir.path) }, "Excluded folder must not appear in scanned items")
+        await coordinator.stop()
+    }
 }

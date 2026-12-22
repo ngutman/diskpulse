@@ -25,7 +25,8 @@ struct MenuBarLabel: View {
         if lowAlert || (model.hasSnapshot && snap.capacityCeilingBytes > 0 && Double(freeBytes) / Double(snap.capacityCeilingBytes) < 0.10) {
             return .lowSpace
         }
-        if growthBytes >= 1_000_000_000 { return .surging }
+        let surgeThresholdBytes = Int64(max(0.5, model.menuBarSurgeThresholdGB) * 1_000_000_000)
+        if growthBytes >= surgeThresholdBytes { return .surging }
         return .calm
     }
 
@@ -230,7 +231,12 @@ struct MenuBarPopoverView: View {
                     }
                     Divider()
                     Toggle("Include Purgeable (Match Finder)", isOn: $model.menuBarIncludePurgeable)
+                    Toggle("Show in Dock", isOn: $model.showInDock)
                     Divider()
+                    Button("Settings…") {
+                        openWindow(id: "settings")
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
                     Button("Quit DiskPulse") { NSApp.terminate(nil) }
                 } label: {
                     Image(systemName: "slider.horizontal.3").font(.system(size: 12))
