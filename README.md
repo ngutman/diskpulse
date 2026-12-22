@@ -128,7 +128,7 @@ Try the workflow with synthetic data using `--demo`. Demo cleanup never touches 
     </tr>
     <tr>
       <td nowrap><strong>⚡ Low Impact</strong></td>
-      <td><code>IOPOL_THROTTLE</code>, paced single-thread incremental scans, sparse deltas, and coalesced SQLite WAL writes.</td>
+      <td>Full scans share directory work across a bounded pool with <code>IOPOL_THROTTLE</code>. Incremental scans stay serial and paced. SQLite writes are coalesced.</td>
     </tr>
   </tbody>
 </table>
@@ -138,7 +138,7 @@ Try the workflow with synthetic data using `--demo`. Demo cleanup never touches 
 ## Quick Start
 
 ### Download Prebuilt App (macOS 14.0+ · Universal)
-1. Download `DiskPulse-0.1.0-universal.dmg` (or `.zip`) from the **[Latest GitHub Release](https://github.com/ngutman/diskpulse/releases/latest)**.
+1. Download `DiskPulse-0.2.0-universal.dmg` (or `.zip`) from the **[Latest GitHub Release](https://github.com/ngutman/diskpulse/releases/latest)**.
 2. Drag **DiskPulse.app** to **Applications** and open it — DiskPulse appears quietly in your menu bar (signed &amp; Apple notarized).
 3. *(Optional)* Verify checksums with `shasum -a 256 -c SHA256SUMS.txt`.
 
@@ -163,6 +163,12 @@ open dist/DiskPulse.app
 ```
 
 ---
+
+## Benchmark the scanner
+
+From a source checkout on macOS, run `./scripts/benchmark-scanner.sh` to time a metadata-only walk of the Data volume and Nix, if mounted. This uses the terminal’s permissions and the default exclusions. It prints aggregate measurements and leaves the app database alone.
+
+To compare against a compatible revision, run `./scripts/benchmark-scanner.sh --warmup origin/main`. This performs five full passes, including a labeled warmup that you can exclude from the comparison. Compare elapsed time alongside CPU time and peak memory. [Measurement details](ARCHITECTURE.md#full-scan-scheduling-and-measurement) explain how to interpret the results.
 
 ## Optional Setup &amp; Diagnostics
 
