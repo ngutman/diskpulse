@@ -6,6 +6,11 @@ import Darwin
 struct DiskPulseApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
+    static func isQuitShortcut(_ characters: String?, modifiers: NSEvent.ModifierFlags) -> Bool {
+        characters?.lowercased() == "q" &&
+            modifiers.intersection([.command, .option, .control, .shift]) == .command
+    }
+
     init() {
         let arguments = CommandLine.arguments
         if let index = arguments.firstIndex(of: "--render-screenshots") {
@@ -67,8 +72,8 @@ struct DiskPulseApp: App {
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleQuit(_:reply:)),
             forEventClass: AEEventClass(kCoreEventClass), andEventID: AEEventID(kAEQuitApplication))
         quitMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.model.cleanup != nil, event.charactersIgnoringModifiers == "q",
-                  event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else { return event }
+            guard let self, self.model.cleanup != nil,
+                  DiskPulseApp.isQuitShortcut(event.charactersIgnoringModifiers, modifiers: event.modifierFlags) else { return event }
             self.model.requestQuit()
             return nil
         }

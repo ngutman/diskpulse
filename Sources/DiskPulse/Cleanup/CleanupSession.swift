@@ -131,7 +131,8 @@ final class CleanupSession: Identifiable {
     }
 
     func review() async {
-        guard !closing, step == .choose, !selection.isEmpty else { return }
+        guard !closing, !selection.isEmpty,
+              step == .choose || (step == .review && trashIssue != nil) else { return }
         issues.removeAll()
         await check(selected, fromTrash: false)
     }
@@ -256,8 +257,8 @@ final class CleanupSession: Identifiable {
             pendingTrash.removeAll { completed.contains($0.id) }
             for id in completed { trashPaths[id] = nil }
         }
-        if action.permanent && progress > 0 { after = await store.reading() }
-        if !succeeded.isEmpty || !recovery.isEmpty { didChange(succeeded + recovery) }
+        if !closing && action.permanent && progress > 0 { after = await store.reading() }
+        if !closing && (!succeeded.isEmpty || !recovery.isEmpty) { didChange(succeeded + recovery) }
         ready = action == .trash && !stopping ? succeeded : []
         step = ready.isEmpty ? .finished : .trash
     }

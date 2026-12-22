@@ -38,7 +38,7 @@ package enum StorageExclusion {
         return standardized
     }
 
-    static func absolute(_ path: String, home: String = NSHomeDirectory()) -> String {
+    package static func absolute(_ path: String, home: String = NSHomeDirectory()) -> String {
         let normalized = RuleEngine.normalizedPath(path, home: home)
         return normalized.hasPrefix("~/") ? home + normalized.dropFirst() : normalized
     }

@@ -53,6 +53,12 @@ struct CleanupView: View {
                 default: ScrollView { details.padding(20) }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            if session.step == .confirming {
+                Toggle("I understand this can’t be undone", isOn: $acknowledged)
+                    .toggleStyle(.checkbox)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20).padding(.vertical, 12)
+            }
             Divider()
             HStack(spacing: 10) { controls }
                 .padding(.horizontal, 18).frame(height: 66).background(t.chrome)
@@ -162,10 +168,13 @@ struct CleanupView: View {
                     guidance("Delete permanently", "Skip Trash and remove these files now. This can’t be undone. You’ll confirm the exact files next.")
                     if let issue = session.trashIssue {
                         guidance("Move to Trash unavailable", issue, warning: true)
-                        if issue.contains("Full Disk Access") {
-                            Button("Open Full Disk Access settings") {
-                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                                    NSWorkspace.shared.open(url)
+                        HStack {
+                            Button("Check again") { Task { await session.review() } }
+                            if issue.contains("Full Disk Access") {
+                                Button("Open Full Disk Access settings") {
+                                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                                        NSWorkspace.shared.open(url)
+                                    }
                                 }
                             }
                         }
@@ -174,18 +183,17 @@ struct CleanupView: View {
                     }
                 }
             case .confirming:
-                Toggle("I understand this can’t be undone", isOn: $acknowledged).toggleStyle(.checkbox)
                 guidance("This can’t be undone", trash ?
                     "Only these files from this cleanup will be permanently deleted from Trash. Original paths are shown below." :
                     "These files will be deleted immediately, bypassing Trash. Check every path before continuing.", warning: true)
             case .trash:
-                guidance("No space freed by moving to Trash", "Put these files back now or permanently delete just this batch. Closing leaves them in Trash and ends in-app recovery. Original paths are shown below.")
+                guidance("No space freed by moving to Trash", "Use Put back now to restore these files to the paths below. After closing, you’ll need to move them out of Trash manually in Finder.")
                 if session.ready.count < session.pendingTrash.count {
                     Button("Recheck all remaining files") { Task { await session.recheckTrash() } }
                 }
             case .finished:
                 if !session.pendingTrash.isEmpty {
-                    guidance("Check remaining files in Trash", "Review \(count(session.pendingTrash)) again to verify which can be restored or deleted. Paths below are original locations. Closing ends in-app recovery.")
+                    guidance("Check remaining files in Trash", "Review \(count(session.pendingTrash)) again to restore or delete them. Original paths are shown below. After closing, restore files manually from Trash in Finder.")
                 }
                 if session.operation?.permanent == true {
                     if let change = session.change, let before = session.before, let after = session.after {

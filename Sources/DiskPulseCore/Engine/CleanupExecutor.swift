@@ -211,7 +211,7 @@ package actor CleanupExecutor: CleanupStore {
         guard lstat("/System/Volumes/Data", &data) == 0,
               let directory = try? Directory(path, device: data.st_dev),
               faccessat(directory.fd, ".", W_OK | X_OK, 0) == 0 else {
-            return "DiskPulse can’t write to ~/.Trash. Check folder permissions and Full Disk Access, then review again."
+            return "DiskPulse can’t write to ~/.Trash. Check folder permissions and try again. If you change Full Disk Access, macOS may ask you to reopen DiskPulse."
         }
         return nil
     }
@@ -252,14 +252,14 @@ package actor CleanupExecutor: CleanupStore {
                 var folders = [path]
                 if category == .logs {
                     let names = try base.names(limit: entryLimit)
-                    let projects = names.filter { $0.contains("-") }
+                    let projects = names.prefix(entryLimit).filter { $0.contains("-") }
                     if names.count > entryLimit || projects.count > projectLimit {
                         result.notices.append("Xcode project list limited. Queued files are checked separately.")
                     }
                     folders = projects.prefix(projectLimit).map { path + "/" + $0 + "/Logs/Build" }
                 }
                 for folder in folders where !exclusions.contains(folder) {
-                    guard remaining > 0, !Task.isCancelled else { break }
+                    guard !Task.isCancelled else { break }
                     let parent: Directory
                     do { parent = try Directory(folder, device: root.device) }
                     catch DirectoryError.missing { continue }
@@ -270,10 +270,12 @@ package actor CleanupExecutor: CleanupStore {
                         records[record.file.id] = record
                         result.files.append(record.file)
                     }
-                    remaining -= min(remaining, names.count)
-                }
-                if remaining == 0 {
-                    result.notices.append("\(category.rawValue) limited to \(entryLimit) entries. Queued files are checked separately.")
+                    // names reads one extra entry to distinguish an exact fit from truncation.
+                    if names.count > remaining {
+                        result.notices.append("\(category.rawValue) limited to \(entryLimit) entries. Queued files are checked separately.")
+                        break
+                    }
+                    remaining -= names.count
                 }
             } catch DirectoryError.missing {
                 continue

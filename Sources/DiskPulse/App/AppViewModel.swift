@@ -302,7 +302,7 @@ enum ScanPacing: String, CaseIterable {
         var result: [String] = []
         for entry in raw {
             guard let normalized = normalizeExcludedPath(entry, homeDirectory: homeDirectory) else { continue }
-            if seen.insert(normalized).inserted {
+            if seen.insert(StorageExclusion.absolute(normalized, home: homeDirectory).lowercased()).inserted {
                 result.append(normalized)
             }
         }
@@ -352,7 +352,7 @@ enum ScanPacing: String, CaseIterable {
     @discardableResult
     func addExcludedPath(_ raw: String) -> Bool {
         guard let normalized = Self.normalizeExcludedPath(raw) else { return false }
-        if !excludedPaths.contains(normalized) {
+        if !excludedPaths.contains(where: { $0.lowercased() == normalized.lowercased() }) {
             excludedPaths.append(normalized)
         }
         return true
@@ -547,7 +547,7 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
         var records = [ClassifiedItem]()
         var changes = [TimeWindow: [DeltaEntry]]()
         func add(_ name: String, _ path: String, _ size: Double, _ purpose: PurposeCategory, _ owner: String,
-                 _ location: String, _ tier: CleanupTier, volume: String = "Data", cap: Double? = nil,
+                 _ location: String, _ tier: CleanupTier, isDirectory: Bool? = true, volume: String = "Data", cap: Double? = nil,
                  flags: APFSFlags = [], process: String? = nil, note: String? = nil,
                  caveat: String = "Allocated blocks", change: [TimeWindow: Double] = [:]) {
             let item = ClassifiedItem(id: path, name: name, path: path, allocatedBytes: gb(size),
@@ -555,7 +555,7 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
                 cleanup: tier, volume: volume, safetyNote: note ?? tier.defaultGuidance, apfsCaveat: caveat, flags: flags,
                 attribution: .init(confidence: process != nil ? .observedOpen :
                     (volume != "Data" || purpose == .unattributed ? .volumeTelemetry : .pathOwner),
-                    processName: process, ownerLabel: owner), isDirectory: false)
+                    processName: process, ownerLabel: owner), isDirectory: isDirectory)
             records.append(item)
             for window in TimeWindow.allCases {
                 let delta = gb(change[window] ?? 0)
@@ -564,7 +564,7 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
             }
         }
         add("Docker virtual disk", "~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw", 84.5,
-            .containersAndVMs, "Docker", "User Library", .manageInApp, cap: 128, flags: .sparse,
+            .containersAndVMs, "Docker", "User Library", .manageInApp, isDirectory: false, cap: 128, flags: .sparse,
             process: "com.docker.virtualization",
             note: "Docker.raw is a sparse virtual disk. Review images and build caches in Docker Desktop before compacting it. Deleting the file directly can destroy containers and volumes.",
             caveat: "Sparse allocated blocks", change: [.m15: 2.1, .h1: 5.8, .h2: 9.4, .h24: 14.8, .d7: 24.5])
@@ -597,7 +597,7 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
             .archiveOrOffload, change: [.h24: 0.2, .d7: 1.1])
         add("Movies & media", "~/Movies", 28.9, .personal, "Media", "Home folders", .archiveOrOffload)
         for file in CleanupDemo.sample.files.prefix(2) {
-            add(file.name, file.path, Double(file.bytes) / 1e9, .personal, "Downloads", "Home folders", .archiveOrOffload)
+            add(file.name, file.path, Double(file.bytes) / 1e9, .personal, "Downloads", "Home folders", .archiveOrOffload, isDirectory: false)
         }
         add("Linux Dev · Parallels", "~/Parallels/Linux Dev.pvm", 28.0, .containersAndVMs, "Parallels",
             "Home folders", .manageInApp, cap: 64, flags: .sparse, change: [.d7: 0.5])
@@ -607,10 +607,10 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
         add("macOS & system data", "/private/var/db", 47.0, .systemAndCaches, "macOS", "Private & temp", .systemManaged)
         for volume in volumes where ["System", "Preboot", "Recovery"].contains(volume.role) {
             add(volume.name, "APFS · " + volume.name, Double(volume.capacityConsumedBytes) / 1e9,
-                .systemAndCaches, "macOS", "APFS volumes", .systemManaged, volume: volume.name)
+                .systemAndCaches, "macOS", "APFS volumes", .systemManaged, isDirectory: nil, volume: volume.name)
         }
         add("Data volume difference", "APFS · Data", 1.5, .unattributed, "APFS", "APFS volumes",
-            .unclassified, caveat: "Unattributed allocation")
+            .unclassified, isDirectory: nil, caveat: "Unattributed allocation")
         items = records
         deltas = changes
 

@@ -12,6 +12,7 @@ private actor MemoryCleanup: CleanupStore {
     private var continuation: CheckedContinuation<Void, Never>?
     private var waiting = [CheckedContinuation<Void, Never>]()
     private(set) var checks = 0
+    private(set) var readings = 0
     func resumeChecks() {
         paused = false
         for waiter in waiting { waiter.resume() }
@@ -50,7 +51,8 @@ private actor MemoryCleanup: CleanupStore {
     }
 
     func reading() async -> CleanupReading? {
-        CleanupReading(container: "disk", capacity: 100, free: operations.isEmpty ? 50 : 46)
+        readings += 1
+        return CleanupReading(container: "disk", capacity: 100, free: operations.isEmpty ? 50 : 46)
     }
 }
 
@@ -168,10 +170,29 @@ private actor MemoryCleanup: CleanupStore {
         XCTAssertEqual(attempts, 1)
     }
 
+    func testQuitShortcutIgnoresCapsLockButRequiresCommandAlone() {
+        XCTAssertTrue(DiskPulseApp.isQuitShortcut("q", modifiers: .command))
+        XCTAssertTrue(DiskPulseApp.isQuitShortcut("Q", modifiers: [.capsLock, .command]))
+        XCTAssertFalse(DiskPulseApp.isQuitShortcut("q", modifiers: .capsLock))
+        XCTAssertFalse(DiskPulseApp.isQuitShortcut("Q", modifiers: [.shift, .command]))
+        XCTAssertFalse(DiskPulseApp.isQuitShortcut("q", modifiers: [.option, .command]))
+        XCTAssertFalse(DiskPulseApp.isQuitShortcut("q", modifiers: [.control, .command]))
+        XCTAssertFalse(DiskPulseApp.isQuitShortcut("w", modifiers: .command))
+    }
+
+    func testDemoDistinguishesFoldersFromCleanupFiles() throws {
+        let items = DemoDataSource().items
+        let directory = try XCTUnwrap(items.first { $0.name == "Xcode DerivedData" })
+        XCTAssertEqual(directory.isDirectory, true)
+        let installer = try XCTUnwrap(items.first { $0.path == CleanupDemo.sample.files.first?.path })
+        XCTAssertEqual(installer.isDirectory, false)
+        XCTAssertNotNil(CleanupCategory.candidate(installer))
+    }
+
     func testMenuQuitStopsWorkBeforeDismissingAndTerminatesOnce() async {
         let model = AppViewModel(source: DemoDataSource())
         let store = MemoryCleanup()
-        let session = CleanupSession(store: store)
+        let session = CleanupSession(store: store) { _ in XCTFail("Quit started a folder refresh") }
         model.cleanup = session
         await session.load()
         for file in session.inventory.files { session.toggle(file.id) }
@@ -188,6 +209,8 @@ private actor MemoryCleanup: CleanupStore {
         XCTAssertEqual(calls, 0)
         await store.resume()
         await batch.value
+        let readings = await store.readings
+        XCTAssertEqual(readings, 1, "Only the pre-deletion reading should run during Quit")
         for _ in 0..<100 where model.cleanup != nil { await Task.yield() }
         model.openCleanup()
         XCTAssertNil(model.cleanup)
@@ -201,7 +224,8 @@ private actor MemoryCleanup: CleanupStore {
 
     func testStopAndDoubleSubmission() async {
         let store = MemoryCleanup()
-        let session = CleanupSession(store: store)
+        var refreshed = [CleanupFile]()
+        let session = CleanupSession(store: store) { refreshed = $0 }
         await session.load()
         for file in session.inventory.files { session.toggle(file.id) }
         await session.review()
@@ -218,6 +242,7 @@ private actor MemoryCleanup: CleanupStore {
         XCTAssertEqual(operations.count, 1)
         XCTAssertEqual(session.issues.count, session.selection.count - 1)
         XCTAssertEqual(session.change, -4)
+        XCTAssertEqual(refreshed.map(\.id), operations.map(\.1))
         XCTAssertEqual(session.step, .finished)
     }
 

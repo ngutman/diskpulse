@@ -83,6 +83,14 @@ import os
         XCTAssertEqual(session.step, .review)
         XCTAssertTrue(manager.fileExists(atPath: source.path))
         XCTAssertNil(session.operation)
+        try manager.moveItem(at: home.appendingPathComponent("elsewhere"), to: home.appendingPathComponent(".Trash"))
+        await session.review()
+        XCTAssertNil(session.trashIssue)
+        XCTAssertEqual(session.ready.count, 1)
+        XCTAssertTrue(manager.fileExists(atPath: source.path))
+        XCTAssertNil(session.operation)
+        await session.execute(.trash)
+        XCTAssertEqual(session.pendingTrash.count, 1)
     }
 
     func testTrashCollisionDeletesOnlyDisambiguatedFile() async throws {
@@ -111,6 +119,20 @@ import os
         XCTAssertTrue(result.nodes.contains { $0.displayName == "Small.pkg" })
         XCTAssertFalse(result.nodes.contains { $0.displayName == "Ignore.txt" })
         XCTAssertEqual(result.totalAllocatedBytes, result.nodes.reduce(0) { $0 + $1.allocatedBytes })
+    }
+
+    func testDiscoveryWarnsOnlyWhenAnEntryWasOmitted() async throws {
+        let home = try fixture()
+        try write(home, "Downloads/File.pkg")
+        let store = CleanupExecutor(fixtureHome: home.path)
+        await store.setLimits(entries: 1, projects: 10)
+        let exact = await store.discover()
+        XCTAssertEqual(exact.files.count, 1)
+        XCTAssertFalse(exact.notices.contains { $0.contains("limited") })
+        try write(home, "Downloads/Another.pkg")
+        let over = await store.discover()
+        XCTAssertEqual(over.files.count, 1)
+        XCTAssertTrue(over.notices.contains { $0.contains("limited") })
     }
 
     func testIndependentBudgetsAndExplicitQueueOutsideProjectLimit() async throws {
