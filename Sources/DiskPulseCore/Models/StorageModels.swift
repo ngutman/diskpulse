@@ -570,18 +570,30 @@ public struct TrendPoint: Codable, Sendable, Identifiable, Hashable {
 }
 
 public struct TrendAnnotation: Codable, Sendable, Identifiable, Hashable {
+    public static let window: TimeInterval = 300
+    public static let thresholdBytes: Int64 = 2_000_000_000
+
     public let id: String
     public let timestamp: Date
     public let label: String
     public let deltaBytes: Int64
     public let isPositiveGrowth: Bool
+    // The matching volume sample can be compacted away independently.
+    public let usedBytes: Int64?
 
-    public init(id: String = UUID().uuidString, timestamp: Date, label: String, deltaBytes: Int64, isPositiveGrowth: Bool) {
+    public init(id: String = UUID().uuidString, timestamp: Date, label: String, deltaBytes: Int64, isPositiveGrowth: Bool,
+                usedBytes: Int64? = nil) {
         self.id = id
         self.timestamp = timestamp
         self.label = label
         self.deltaBytes = deltaBytes
         self.isPositiveGrowth = isPositiveGrowth
+        self.usedBytes = usedBytes
+    }
+
+    func withContext(_ label: String) -> Self {
+        Self(id: id, timestamp: timestamp, label: label, deltaBytes: deltaBytes,
+             isPositiveGrowth: isPositiveGrowth, usedBytes: usedBytes)
     }
 }
 
@@ -634,6 +646,8 @@ public struct AlertEvent: Codable, Sendable, Identifiable, Hashable {
     public let detail: String
     public let observedBytes: Int64
     public let isActive: Bool
+    /// The limit when this transition was recorded. Older events only have it in detail.
+    public let thresholdBytes: Int64?
 
     public init(
         id: String = UUID().uuidString,
@@ -642,7 +656,8 @@ public struct AlertEvent: Codable, Sendable, Identifiable, Hashable {
         title: String,
         detail: String,
         observedBytes: Int64,
-        isActive: Bool = true
+        isActive: Bool = true,
+        thresholdBytes: Int64? = nil
     ) {
         self.id = id
         self.ruleId = ruleId
@@ -651,6 +666,7 @@ public struct AlertEvent: Codable, Sendable, Identifiable, Hashable {
         self.detail = detail
         self.observedBytes = observedBytes
         self.isActive = isActive
+        self.thresholdBytes = thresholdBytes
     }
 }
 

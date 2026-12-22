@@ -215,6 +215,50 @@ final class CoordinatorIntegrationTests: XCTestCase {
         XCTAssertFalse(watcher.running)
     }
 
+    func testFileHintsRequireCurrentChangesAndStayInMemory() async throws {
+        struct TrackedFile: FileScanning, ProcessSampling {
+            let path = "/Users/demo/build/image"
+            let stale: Bool
+
+            func scan(options: FileScanOptions, onProgress: (@Sendable (Int, Int64) -> Void)?) async throws -> ScanSummary {
+                let file = ScannedNode(path: path, displayName: "image", allocatedBytes: 1_000_000_000,
+                                       logicalBytes: 1_000_000_000, isDirectory: false)
+                return .init(startedAt: .now, completedAt: .now, rootPath: options.rootPath,
+                             nodes: [file], trackedLargeMutableFiles: [file],
+                             totalAllocatedBytes: file.allocatedBytes, totalLogicalBytes: file.logicalBytes)
+            }
+
+            func probeFiles(paths: [String]) async -> [String: (allocatedBytes: Int64, logicalBytes: Int64, modifiedAt: Date?)] {
+                [path: (6_000_000_000, 6_000_000_000, stale ? .distantPast : .now)]
+            }
+
+            func sampleOpenProcesses(forPaths paths: [String]) async -> [String: ProcessAttribution] {
+                [path: .init(confidence: .observedOpen, processName: "Editor", ownerLabel: "Editor", observedAt: .now)]
+            }
+        }
+
+        for stale in [true, false] {
+            let file = TrackedFile(stale: stale)
+            let volume = TestVolume()
+            let db = try StorageDatabase(path: ":memory:")
+            let coordinator = DiskPulseCoordinator(volumeCollector: volume, scanner: file, watcher: TestWatcher(),
+                                                   processSampler: file, database: db, scanRoots: ["/Users/demo/build"])
+            await coordinator.refreshNow()
+            await volume.grow(by: 5_000_000_000)
+            await coordinator.poll(tick: 2)
+            let state = await coordinator.currentState
+            XCTAssertEqual(state?.items.first { $0.path == file.path }?.attribution.processName, "Editor")
+            await volume.grow(by: 5_000_000_000)
+            await coordinator.poll(tick: 3)
+            let updated = await coordinator.currentState
+            XCTAssertEqual(updated?.annotationsByWindow[.m15]?.last?.label,
+                           stale ? "Storage growth" : "File open in Editor (+5.0 GB)")
+            await coordinator.stop()
+            let notes = try db.loadTrendAnnotations(window: .m15, now: .now)
+            XCTAssertEqual(notes.map(\.label), ["Storage growth", "Storage growth"])
+        }
+    }
+
     func testQuickPollMutableFileDriftAndAnnotations() async throws {
         let root = try temporaryDirectory()
         let file = root.appendingPathComponent("Docker.raw")
@@ -252,6 +296,7 @@ final class CoordinatorIntegrationTests: XCTestCase {
         let marks = try db.loadTrendAnnotations(window: .h2, now: Date())
         XCTAssertEqual(marks.map(\.isPositiveGrowth), [true, false])
         XCTAssertEqual(marks.last?.deltaBytes, -2_000_000_000)
+        XCTAssertEqual(marks.map(\.usedBytes), [22_500_000_000, 20_500_000_000])
         await coordinator.stop()
     }
 

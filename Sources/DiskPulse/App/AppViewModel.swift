@@ -612,11 +612,11 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
 
         func ago(_ hours: Double) -> Date { now.addingTimeInterval(-hours * 3600) }
         let anchors: [(Double, Double)] = [(720, 610), (480, 645), (300, 632), (168, 656.6), (72, 694),
-            (24, 706), (12, 712), (7, 719), (6, 720), (5.75, 678), (3, 665), (2, 665.6),
-            (1, 672), (0.25, 677), (0, 680.0)]
+            (24, 706), (12, 712), (7, 719), (5.8, 720), (5.75, 678), (3, 665), (2, 665.6),
+            (1.95, 680), (1, 679), (0.52, 680), (0.51, 697), (0.5, 680.2), (0, 680.0)]
         var points: [TrendPoint] = []
         for (start, end) in zip(anchors, anchors.dropFirst()) {
-            let count = max(1, Int((start.0 - end.0) / (start.0 > 24 ? 3 : 0.25)))
+            let count = max(1, Int((start.0 - end.0) / (start.0 > 168 ? 1 : 0.25)))
             for index in 0..<count {
                 let fraction = Double(index) / Double(count)
                 let used = start.1 + (end.1 - start.1) * fraction + sin(fraction * .pi * 4) * min(1.5, Double(count) / 20)
@@ -628,18 +628,30 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
         trendPoints = points
         trendAnnotations = [
             .init(timestamp: ago(5.75), label: "Worktree & build cleanup", deltaBytes: gb(-42.0), isPositiveGrowth: false),
-            .init(timestamp: now, label: "Docker builds", deltaBytes: gb(14.4), isPositiveGrowth: true)
+            .init(timestamp: ago(1.95), label: "Docker builds", deltaBytes: gb(14.4), isPositiveGrowth: true),
+            .init(timestamp: ago(0.51), label: "File open in Xcode (+17.0 GB)", deltaBytes: gb(17), isPositiveGrowth: true),
+            .init(timestamp: ago(0.5), label: "Space reclaimed", deltaBytes: gb(-16.8), isPositiveGrowth: false)
         ]
-        alertRules = [
-            .init(id: "growth", title: "Rapid Growth", kind: .burnRateSpike, thresholdBytes: gb(5), window: .h1),
-            .init(id: "docker", title: "Docker.raw Watchlist", kind: .pathBudget, thresholdBytes: gb(80), targetMatch: records[0].path),
-            .init(id: "floor", title: "Low Free Space", kind: .lowFreeSpace, thresholdBytes: gb(100)),
-            .init(id: "derived-data", title: "Xcode DerivedData Watchlist", kind: .pathBudget, thresholdBytes: gb(25), targetMatch: "~/Library/Developer/Xcode/DerivedData")
-        ]
+        let growth = AlertRule(id: "growth", title: "Rapid storage burn", kind: .burnRateSpike, thresholdBytes: gb(5), window: .h1)
+        let docker = AlertRule(id: "docker", title: "Docker.raw", kind: .pathBudget, thresholdBytes: gb(80), targetMatch: records[0].path)
+        let derived = AlertRule(id: "derived-data", title: "Xcode DerivedData", kind: .pathBudget, thresholdBytes: gb(25),
+                                targetMatch: "~/Library/Developer/Xcode/DerivedData")
+        let floor = AlertRule(id: "floor", title: "Low free space", kind: .lowFreeSpace, thresholdBytes: gb(100))
+        alertRules = [growth, docker, derived, floor]
+        func event(_ rule: AlertRule, _ hoursAgo: Double, _ value: Double, recovered: Bool = false) -> AlertEvent {
+            AlertEvent(ruleId: rule.id, triggeredAt: ago(hoursAgo), title: rule.title,
+                       detail: "\(recovered ? "Recovered" : "Triggered") at \(value) GB", observedBytes: gb(value),
+                       isActive: !recovered, thresholdBytes: rule.thresholdBytes)
+        }
         alertEvents = [
-            .init(ruleId: "growth", triggeredAt: ago(0.35), title: "Rapid Growth", detail: "Builds added 8.0 GB in one hour.", observedBytes: gb(8.0)),
-            .init(ruleId: "docker", triggeredAt: ago(0.6), title: "Docker.raw Watchlist", detail: "Docker.raw passed 80 GB allocated.", observedBytes: gb(84.5)),
-            .init(ruleId: "derived-data", triggeredAt: ago(8), title: "Xcode DerivedData Watchlist", detail: "DerivedData reached 31.2 GB before cleanup.", observedBytes: gb(31.2), isActive: false)
+            event(growth, 0.3, 8), event(docker, 0.55, 84.5),
+            event(derived, 1.2, 22, recovered: true), event(derived, 1.8, 31.2),
+            event(floor, 18, 112, recovered: true), event(floor, 18.3, 94),
+            event(growth, 20, 3.2, recovered: true), event(growth, 20.5, 6.1),
+            event(docker, 26, 72, recovered: true), event(docker, 27, 82),
+            event(derived, 28, 18, recovered: true), event(derived, 28.2, 27),
+            event(growth, 34, 4, recovered: true), event(growth, 34.8, 7.5),
+            event(floor, 48, 130, recovered: true), event(floor, 48.7, 91)
         ]
     }
 
@@ -671,11 +683,12 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
                 return path == prefix || path.hasPrefix(prefix == "/" ? "/" : prefix + "/")
             }.reduce(0) { $0 + $1.allocatedBytes }
         }
-        let triggered = rule.isEnabled && (rule.kind == .lowFreeSpace ? observed < rule.thresholdBytes : observed > rule.thresholdBytes)
+        guard rule.isEnabled, (rule.snoozedUntil ?? .distantPast) <= Date.now else { return }
+        let triggered = rule.kind == .lowFreeSpace ? observed < rule.thresholdBytes : observed > rule.thresholdBytes
         if (alertEvents.first { $0.ruleId == rule.id }?.isActive ?? false) != triggered {
             alertEvents.insert(.init(ruleId: rule.id, title: rule.title,
                 detail: "\(triggered ? "Triggered" : "Cleared") at \(ByteFormatting.decimalString(observed))",
-                observedBytes: observed, isActive: triggered), at: 0)
+                observedBytes: observed, isActive: triggered, thresholdBytes: rule.thresholdBytes), at: 0)
         }
     }
 

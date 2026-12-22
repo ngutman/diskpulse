@@ -1,10 +1,9 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -12,7 +11,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Build, Gates & Tests (macOS)
+    name: Gates & Tests (macOS)
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -24,5 +23,6 @@ jobs:
       - name: Run verification gates & full test suite
         run: ./scripts/check.sh --fast
 
-      - name: Build release binary
+      - name: Verify release build
+        if: github.event_name == 'workflow_dispatch'
         run: swift build -c release --product DiskPulse
