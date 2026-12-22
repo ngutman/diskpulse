@@ -37,6 +37,8 @@ final class EngineAndPersistenceTests: XCTestCase {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
             process.currentDirectoryURL = root
+            // Scrub inherited GIT_* variables (e.g. GIT_INDEX_FILE when running inside a git pre-commit hook).
+            process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
             process.arguments = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                                  "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null"] + arguments
             process.standardOutput = FileHandle.nullDevice

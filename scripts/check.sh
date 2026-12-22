@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+MODE="default"
+for arg in "$@"; do
+  case "$arg" in
+    --fast|--pre-commit) MODE="fast" ;;
+    --release)           MODE="release" ;;
+    --help|-h)
+      cat <<'USAGE'
+Usage: ./scripts/check.sh [--fast | --pre-commit | --release]
+
+Gates run:
+  --fast / --pre-commit : Hygiene + Privacy + Safety/Architecture + Full swift test
+  (default)             : Above + Thread Sanitizer (CoreRegressionTests + SettingsFuzzTests)
+  --release             : Above + Release app bundle + codesign verify + headless screenshot smoke
+USAGE
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 64
+      ;;
+  esac
+done
+
+fail() {
+  echo "" >&2
+  echo "GATE FAILED: $1" >&2
+  exit 1
+}
+
+step() {
+  echo ""
+  echo "==> [gate] $1"
+}
+
+# Runs ripgrep and fails loudly on BOTH matches (exit 0) AND rg errors (exit >= 2).
+# Only exit 1 (no matches) is considered clean.
+rg_must_be_empty() {
+  local message="$1"
+  shift
+  local out=""
+  local rc=0
+  out="$(rg "$@" 2>&1)" || rc=$?
+  if (( rc == 0 )); then
+    echo "$out" >&2
+    fail "$message"
+  elif (( rc != 1 )); then
+    echo "$out" >&2
+    fail "ripgrep error (exit $rc) while checking: $message"
+  fi
+}
+
+# Collect tracked + staged text files (respects .gitignore; ignores deleted files)
+TRACKED_FILES=()
+while IFS= read -r f; do
+  [[ -f "$f" ]] && TRACKED_FILES+=("$f")
+done < <(git ls-files -co --exclude-standard)
+
+# ---------------------------------------------------------------------------
+# Gate 1: Forbidden / stray files & merge conflict markers
+# ---------------------------------------------------------------------------
+step "1/6 Repo hygiene & stray files"
+
+STRAY=$(git ls-files -co --exclude-standard | grep -E '(^|/)\.DS_Store$|\.sqlite(-wal|-shm)?$|\.xcresult$|\.xcarchive$|^dist/|^screenshots/|^DerivedData/' || true)
+if [[ -n "$STRAY" ]]; then
+  echo "$STRAY" >&2
+  fail "Forbidden or build-artifact files found in working tree/index."
+fi
+
+for f in "${TRACKED_FILES[@]}"; do
+  case "$f" in
+    docs/assets/*|Resources/*) continue ;;
+  esac
+  size=$(stat -f%z "$f" 2>/dev/null || echo 0)
+  if (( size > 2097152 )); then
+    fail "Oversized non-asset file ($size bytes): $f"
+  fi
+done
+
+CONFLICTS=$(git grep -n -I -E '^(<{7}|={7}|>{7})( |$)' -- ':!scripts/check.sh' || true)
+if [[ -n "$CONFLICTS" ]]; then
+  echo "$CONFLICTS" >&2
+  fail "Unresolved Git conflict markers found."
+fi
+
+# ---------------------------------------------------------------------------
+# Gate 2: Public-repo privacy & secret leak checks
+# ---------------------------------------------------------------------------
+step "2/6 Privacy & secret hygiene"
+
+SCAN_PATHS=(Sources Tests Resources scripts README.md ARCHITECTURE.md AGENTS.md .githooks)
+EXISTING_SCAN_PATHS=()
+for p in "${SCAN_PATHS[@]}"; do
+  [[ -e "$p" ]] && EXISTING_SCAN_PATHS+=("$p")
+done
+
+# 2a. Check current OS username is never hardcoded in tracked files
+CURRENT_USER="$(id -un)"
+case "$CURRENT_USER" in
+  root|user|demo|alice|bob|runner|ubuntu|admin|mac) ;;
+  *)
+    if (( ${#CURRENT_USER} >= 3 )); then
+      rg_must_be_empty "Local username leaked in tracked files." \
+        -n -i --fixed-strings -- "$CURRENT_USER" "${EXISTING_SCAN_PATHS[@]}"
+    fi
+    ;;
+esac
+
+# 2b. Check for hardcoded /Users/<real-name>/ outside allowlisted placeholders
+rg_must_be_empty "Non-placeholder /Users/<name>/ path found. Use ~/ or /Users/demo/." \
+  -n -P --glob '!scripts/check.sh' -- \
+  '/Users/(?!(demo|alice|bob|fuzzuser|someone|another-user|username|user|you|<[^>]+>|\$\{|\[\^)[/A-Za-z0-9._-]*)[A-Za-z0-9._-]+/' \
+  "${EXISTING_SCAN_PATHS[@]}"
+
+# 2c. Personal emails, signing Team IDs, and secret tokens
+rg_must_be_empty "Personal email, signing Team ID, or secret token detected." \
+  -n -i --glob '!scripts/check.sh' -e \
+  '(@gmail\.com|@yahoo\.com|@icloud\.com|@hotmail\.com|Developer ID Application:.*\([A-Z0-9]{10}\)|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' \
+  "${EXISTING_SCAN_PATHS[@]}"
+
+# 2d. Ensure git author email isn't an accidental personal consumer email
+GIT_EMAIL="$(git config user.email || true)"
+if [[ -z "${DISKPULSE_ALLOW_PERSONAL_EMAIL:-}" && "$GIT_EMAIL" =~ @(gmail|yahoo|icloud|hotmail)\.com$ ]]; then
+  fail "git user.email is set to a personal address ($GIT_EMAIL). Configure your GitHub noreply email in this repo."
+fi
+
+# ---------------------------------------------------------------------------
+# Gate 3: Read-only, zero-network, no debug cruft, clean layer boundaries
+# ---------------------------------------------------------------------------
+step "3/6 Read-only, zero-network & architecture boundaries"
+
+rg_must_be_empty "Disallowed network or destructive filesystem API found in Sources/." \
+  -n -e '\b(URLSession|NWConnection|CFStreamCreatePair|removeItem|trashItem|unlink|rmdir)\b' Sources
+
+rg_must_be_empty "Stray print()/debugPrint() found in Sources/. Use DiagnosticsRecorder / gated os.Logger." \
+  -n -e '(^|[^A-Za-z0-9_])(print|debugPrint)\s*\(' Sources
+
+rg_must_be_empty "Sources/DiskPulseCore must stay UI-free (no SwiftUI/AppKit imports)." \
+  -n -e '^import (SwiftUI|AppKit)\b' Sources/DiskPulseCore
+
+# ---------------------------------------------------------------------------
+# Gate 4: Full Swift build & test suite
+# ---------------------------------------------------------------------------
+step "4/6 Full test suite (swift test)"
+swift test
+
+# ---------------------------------------------------------------------------
+# Gate 5: Thread Sanitizer (concurrency & settings races)
+# ---------------------------------------------------------------------------
+if [[ "$MODE" == "default" || "$MODE" == "release" ]]; then
+  step "5/6 Thread Sanitizer (CoreRegressionTests + SettingsFuzzTests)"
+  TSAN_SCRATCH="/tmp/dp-tsan-check"
+  swift test --sanitize=thread --scratch-path "$TSAN_SCRATCH" --filter CoreRegressionTests
+  swift test --sanitize=thread --scratch-path "$TSAN_SCRATCH" --filter SettingsFuzzTests/testRapidSettingsToggleOrderingRaceFuzz
+  swift test --sanitize=thread --scratch-path "$TSAN_SCRATCH" --filter SettingsFuzzTests/testBombadilStatefulSettingsAndCoordinatorFuzz
+else
+  echo ""
+  echo "==> [gate] 5/6 Thread Sanitizer skipped (--fast / --pre-commit)"
+fi
+
+# ---------------------------------------------------------------------------
+# Gate 6: Release bundle, codesign & headless 2x screenshot smoke
+# ---------------------------------------------------------------------------
+if [[ "$MODE" == "release" ]]; then
+  step "6/6 Release bundle, codesign & headless screenshot smoke"
+  ./scripts/bundle-app.sh release
+  codesign --verify --deep --strict ./dist/DiskPulse.app
+
+  SHOT_DIR="$(mktemp -d)"
+  trap 'rm -rf "$SHOT_DIR"' EXIT
+  ./dist/DiskPulse.app/Contents/MacOS/DiskPulse --render-screenshots "$SHOT_DIR"
+  SHOT_COUNT="$(find "$SHOT_DIR" -maxdepth 1 -name '*.png' | wc -l | tr -d ' ')"
+  if (( SHOT_COUNT < 8 )); then
+    fail "Expected at least 8 rendered screenshots, got $SHOT_COUNT."
+  fi
+  echo "    Verified $SHOT_COUNT rendered 2x screenshots."
+else
+  echo ""
+  echo "==> [gate] 6/6 Release bundle smoke skipped (pass --release for full bundle verification)"
+fi
+
+echo ""
+echo "ALL GATES PASSED ($MODE)."

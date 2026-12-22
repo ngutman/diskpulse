@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+# Scrub parent git hook env vars so nested git commands inside tests (e.g. worktree fixtures)
+# never inherit the repo's GIT_INDEX_FILE / GIT_DIR.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR
+exec "$ROOT_DIR/scripts/check.sh" --pre-commit
