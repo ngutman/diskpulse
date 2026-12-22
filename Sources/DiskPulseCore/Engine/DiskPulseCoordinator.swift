@@ -75,6 +75,7 @@ public actor DiskPulseCoordinator {
     private var isRunningFullScan = false
     private var pendingFullScan = false
     private var pendingRoots = Set<String>()
+    private var cleanupRoots = Set<String>()
     private var targetCooldownUntil: [String: Date] = [:]
     private var scanID: UUID?
     private var progress: String?
@@ -267,6 +268,7 @@ public actor DiskPulseCoordinator {
         worker?.cancel()
         worker = nil
         pendingRoots.removeAll()
+        cleanupRoots.removeAll()
         pendingFullScan = false
         isRunningFullScan = false
         targetCooldownUntil.removeAll()
@@ -294,6 +296,26 @@ public actor DiskPulseCoordinator {
         publish()
         for continuation in subscribers.values { continuation.finish() }
         subscribers.removeAll()
+    }
+
+    /// Refresh only affected directories and container telemetry, even during target cooldown.
+    package func refreshAfterCleanup(_ files: [CleanupFile]) async {
+        guard let id = session, !files.isEmpty else { return }
+        let folders = Set(files.compactMap { file -> String? in
+            guard let location = CleanupCategory.location(file.path), location.category == file.category,
+                  CleanupCategory.accepts(location) else { return nil }
+            return (location.path as NSString).deletingLastPathComponent
+        })
+        guard !folders.isEmpty else { return }
+        let paths = Set(folders.union(["~/.Trash"]).compactMap { watchedPath(($0 as NSString).expandingTildeInPath) })
+        if !paths.isEmpty, lastReconciled != nil || isRunningFullScan {
+            cleanupRoots.formUnion(paths)
+            pendingRoots.formUnion(paths)
+            startWorker()
+        }
+        await collectVolume(full: true)
+        guard session == id, !Task.isCancelled else { return }
+        rebuild(persist: false)
     }
 
     public func refreshNow() async {
@@ -405,25 +427,10 @@ public actor DiskPulseCoordinator {
     private static func normalizeCustomExcludedPaths(_ raw: [String]) -> [String] {
         var seen = Set<String>()
         var result: [String] = []
-        let dataPrefix = "/System/Volumes/Data"
-        let home = (NSHomeDirectory() as NSString).standardizingPath
         for entry in raw {
-            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty,
-                  trimmed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
-                  trimmed.hasPrefix("/") || trimmed.hasPrefix("~/"),
-                  !trimmed.split(separator: "/").contains("..") else { continue }
-            let expanded = trimmed.hasPrefix("~/") ? home + "/" + String(trimmed.dropFirst(2)) : trimmed
-            var standardized = (expanded as NSString).standardizingPath
-            if standardized.count > 1 && standardized.hasSuffix("/") { standardized.removeLast() }
-            if standardized == dataPrefix { continue }
-            if standardized.hasPrefix(dataPrefix + "/") {
-                standardized = String(standardized.dropFirst(dataPrefix.count))
-            }
-            guard standardized.hasPrefix("/"), standardized != "/", standardized != dataPrefix else { continue }
-            if seen.insert(standardized).inserted {
-                result.append(standardized)
-            }
+            guard let value = StorageExclusion.normalized(entry) else { continue }
+            let path = StorageExclusion.absolute(value)
+            if seen.insert(path.lowercased()).inserted { result.append(path) }
         }
         return result
     }
@@ -444,7 +451,7 @@ public actor DiskPulseCoordinator {
                 variants.append("/private" + excluded)
             }
             return candidates.contains { candidate in
-                variants.contains { candidate.under($0) }
+                variants.contains { candidate.lowercased().under($0.lowercased()) }
             }
         }
     }
@@ -585,9 +592,12 @@ public actor DiskPulseCoordinator {
             let nowStart = Date()
             let rawTargets = full ? roots : index.targets(for: pendingRoots, roots: roots)
             let targets = full ? rawTargets : rawTargets.filter { target in
+                if cleanupRoots.contains(where: { $0.under(target) }) { return true }
                 guard let until = targetCooldownUntil[target] else { return true }
                 return nowStart >= until
             }
+            let urgent = cleanupRoots
+            cleanupRoots.removeAll()
             pendingRoots.removeAll()
             pendingFullScan = false
             if !full && targets.isEmpty { continue }
@@ -610,7 +620,8 @@ public actor DiskPulseCoordinator {
                 for target in targets {
                     try Task.checkCancellation()
                     guard let root = roots.first(where: { $0 == "/" || target.under($0) }) else { continue }
-                    let shallowOnly = !full && BurstCoalescer.isProtectedBoundary(target) && next.hasChildNodes(under: target)
+                    let directCleanup = !full && urgent.contains(target) && BurstCoalescer.isProtectedBoundary(target)
+                    let shallowOnly = directCleanup || (!full && BurstCoalescer.isProtectedBoundary(target) && next.hasChildNodes(under: target))
                     let baseExcluded = FileScanOptions(rootPath: target).excludedPrefixes
                     let extraExcluded = customExcludedPaths.flatMap { p -> [String] in
                         var list = [p, "/System/Volumes/Data" + p]
@@ -626,7 +637,7 @@ public actor DiskPulseCoordinator {
                         return list
                     }
                     var options = FileScanOptions(rootPath: target, volumeName: target.under("/nix") ? "Nix Store" : "Data",
-                                                  maxDetailDepth: shallowOnly ? 0 : 12,
+                                                  maxDetailDepth: shallowOnly ? 1 : 12,
                                                   excludedPrefixes: baseExcluded + extraExcluded,
                                                   throttleIO: true,
                                                   expectedRootDevice: full ? nil : index.devices[root])
@@ -1062,7 +1073,7 @@ extension ClassifiedItem {
             purpose: purpose, software: software, location: location, cleanup: cleanup, volume: volume,
             safetyNote: safetyNote, apfsCaveat: apfsCaveat, flags: flags,
             attribution: .init(confidence: .pathOwner, ownerLabel: software), gitMetadata: gitMetadata,
-            modifiedAt: modifiedAt, isRemainder: isRemainder)
+            modifiedAt: modifiedAt, isRemainder: isRemainder, isDirectory: isDirectory)
     }
 }
 
@@ -1134,6 +1145,15 @@ private struct ScanIndex {
         // Only replace the direct-files remainder bucket for `path` (plus any direct
         // large files emitted directly inside `path`), preserving all child subtrees.
         nodes.removeValue(forKey: path)
+        let prefix = path == "/" ? "/" : path + "/"
+        let direct = nodes.values.filter { node in
+            !node.isDirectory && node.path.hasPrefix(prefix) && (node.path as NSString).deletingLastPathComponent == path
+        }
+        for file in direct {
+            nodes[file.path] = nil
+            promoted.remove(file.path)
+            tracked.remove(file.path)
+        }
         for node in summary.nodes where node.path == path || ((node.path as NSString).deletingLastPathComponent == path && !node.isDirectory) {
             nodes[node.path] = node
         }

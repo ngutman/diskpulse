@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CleanupPlatform
 
 /// The only writer of selected user files. A fresh actor is created for each explicit cleanup session.
 package actor CleanupExecutor: CleanupStore {
@@ -102,7 +103,7 @@ package actor CleanupExecutor: CleanupStore {
             }
             defer { closedir(stream) }
             var names = [String]()
-            while names.count <= limit {
+            while names.count <= limit && !Task.isCancelled {
                 errno = 0
                 guard let entry = readdir(stream) else {
                     if errno != 0 { throw Blocked("Incomplete directory listing.") }
@@ -122,6 +123,8 @@ package actor CleanupExecutor: CleanupStore {
         let originalParent: ino_t
         var stamp: Fingerprint
         var trashParent: ino_t?
+        var trashName: String?
+        var currentName: String { trashName ?? file.name }
         var recoveryIssue: String?
     }
 
@@ -131,6 +134,19 @@ package actor CleanupExecutor: CleanupStore {
     private var queued = [String: Record]()
     private var reviewed = Set<UUID>()
     private let collector = APFSVolumeCollector()
+    private var reviewGeneration = UUID()
+    private var imageCheck: Task<[String]?, Never>?
+    private var imageProbe: @Sendable () async -> [String]? = { await APFSVolumeCollector.attachedDiskImages() }
+    private var entryLimit = 12_000
+    private var projectLimit = 200
+
+    private var removalFlags: Int32 {
+        #if DEBUG
+        if forceLegacyCheck { return 0 }
+        #endif
+        if #available(macOS 27, *) { return diskPulseBusyFlag() }
+        return 0
+    }
 
     package init(excludedPaths: [String]) {
         home = NSHomeDirectory()
@@ -138,6 +154,10 @@ package actor CleanupExecutor: CleanupStore {
     }
 
     #if DEBUG
+    private var forceLegacyCheck = false
+    func useLegacyCheck() { forceLegacyCheck = true }
+    func setImageProbe(_ probe: @escaping @Sendable () async -> [String]?) { imageProbe = probe }
+    func setLimits(entries: Int, projects: Int) { entryLimit = entries; projectLimit = projects }
     private var beforeClaim: (@Sendable () throws -> Void)?
     private var afterMove: (@Sendable () -> Void)?
     func setAfterMove(_ hook: @escaping @Sendable () -> Void) { afterMove = hook }
@@ -177,17 +197,51 @@ package actor CleanupExecutor: CleanupStore {
         return record.file
     }
 
-    package func discover() -> CleanupInventory {
-        defer { queued.removeAll() }
-        records.removeAll()
+    package func unqueue(_ id: UUID) {
+        if let path = queued.first(where: { $0.value.file.id == id })?.key { queued[path] = nil }
+    }
+
+    package func requiresRecovery(_ id: UUID) -> Bool { records[id]?.recoveryIssue != nil }
+    package func trashPath(_ id: UUID) -> String? { records[id]?.trashName.map { "~/.Trash/" + $0 } }
+
+    package func trashIssue() -> String? {
+        let path = home + "/.Trash"
+        guard !exclusions.contains(path) else { return "Trash is excluded in Settings." }
+        var data = stat()
+        guard lstat("/System/Volumes/Data", &data) == 0,
+              let directory = try? Directory(path, device: data.st_dev),
+              faccessat(directory.fd, ".", W_OK | X_OK, 0) == 0 else {
+            return "DiskPulse can’t write to ~/.Trash. Check folder permissions and Full Disk Access, then review again."
+        }
+        return nil
+    }
+
+    package func invalidateReview() {
         reviewed.removeAll()
+        reviewGeneration = UUID()
+        imageCheck?.cancel()
+        imageCheck = nil
+    }
+
+    package func discover() -> CleanupInventory {
+        records.removeAll()
+        invalidateReview()
         var result = CleanupInventory()
         var data = stat()
         guard lstat("/System/Volumes/Data", &data) == 0, let root = try? Directory(home, device: data.st_dev) else {
             return CleanupInventory(notices: ["Cleanup requires a local home on the startup data volume."])
         }
-        var remaining = 12_000
+        // Explicit picks are not subject to directory order or browsing limits.
+        for pick in queued.values {
+            guard !Task.isCancelled else { return CleanupInventory() }
+            guard let parent = try? Directory(pick.originalFolder, device: root.device, inode: pick.originalParent),
+                  let fresh = candidate(pick.file.category, parent: parent, name: pick.file.name),
+                  fresh.stamp == pick.stamp else { continue }
+            records[pick.file.id] = pick
+            result.files.append(pick.file)
+        }
         for category in CleanupCategory.allCases {
+            var remaining = entryLimit
             let path = home + "/" + category.root
             guard !exclusions.contains(path) else {
                 result.notices.append(category.rawValue + " excluded in Settings.")
@@ -197,9 +251,12 @@ package actor CleanupExecutor: CleanupStore {
                 let base = try Directory(path, device: root.device)
                 var folders = [path]
                 if category == .logs {
-                    let names = try base.names(limit: 200)
-                    if names.count > 200 { result.notices.append("Showing up to 200 Xcode projects.") }
-                    folders = names.prefix(200).filter { $0.contains("-") }.map { path + "/" + $0 + "/Logs/Build" }
+                    let names = try base.names(limit: entryLimit)
+                    let projects = names.filter { $0.contains("-") }
+                    if names.count > entryLimit || projects.count > projectLimit {
+                        result.notices.append("Xcode project list limited. Queued files are checked separately.")
+                    }
+                    folders = projects.prefix(projectLimit).map { path + "/" + $0 + "/Logs/Build" }
                 }
                 for folder in folders where !exclusions.contains(folder) {
                     guard remaining > 0, !Task.isCancelled else { break }
@@ -208,34 +265,48 @@ package actor CleanupExecutor: CleanupStore {
                     catch DirectoryError.missing { continue }
                     let names = try parent.names(limit: remaining)
                     for name in names.prefix(remaining) {
-                        guard var record = candidate(category, parent: parent, name: name) else { continue }
-                        if let pick = queued[record.file.path], pick.stamp == record.stamp,
-                           pick.originalParent == parent.inode { record = pick }
+                        guard let record = candidate(category, parent: parent, name: name) else { continue }
+                        if let pick = queued[record.file.path], records[pick.file.id] != nil { continue }
                         records[record.file.id] = record
                         result.files.append(record.file)
                     }
                     remaining -= min(remaining, names.count)
                 }
+                if remaining == 0 {
+                    result.notices.append("\(category.rawValue) limited to \(entryLimit) entries. Queued files are checked separately.")
+                }
             } catch DirectoryError.missing {
                 continue
             } catch { result.notices.append(category.rawValue + " could not be fully checked.") }
         }
-        if remaining == 0 { result.notices.append("Listing limited to 12,000 entries.") }
         result.files.sort { $0.bytes > $1.bytes }
         return result
     }
 
-    private func validate(_ record: Record) async throws -> Directory {
+    private func mountedImages(review: Bool) async -> [String]? {
+        // Only concurrent, read-only checks may share a probe. Execution always probes afresh.
+        guard review else { return await imageProbe() }
+        if let imageCheck { return await imageCheck.value }
+        let generation = reviewGeneration
+        let task = Task { [imageProbe] in await imageProbe() }
+        imageCheck = task
+        let paths = await task.value
+        if generation == reviewGeneration { imageCheck = nil }
+        return paths
+    }
+
+    private func validate(_ record: Record, review: Bool = false) async throws -> Directory {
+        try Task.checkCancellation()
         if let issue = record.recoveryIssue { throw Blocked(issue) }
         let stamp = record.stamp
-        let name = record.file.name
+        let name = record.currentName
         let path = record.trashParent == nil ? record.originalFolder : home + "/.Trash"
         let full = path + "/" + name
         guard !exclusions.contains(record.file.path), !exclusions.contains(full) else {
             throw Blocked("Excluded in Settings.")
         }
-        if name.lowercased().hasSuffix(".dmg") {
-            guard let paths = await APFSVolumeCollector.attachedDiskImages() else {
+        if record.file.name.lowercased().hasSuffix(".dmg") {
+            guard let paths = await mountedImages(review: review) else {
                 throw Blocked("Couldn’t verify mounted disk images.")
             }
             for image in paths {
@@ -245,6 +316,7 @@ package actor CleanupExecutor: CleanupStore {
                 }
             }
         }
+        try Task.checkCancellation()
         let dir = try Directory(path, device: stamp.device, inode: record.trashParent ?? record.originalParent)
         guard try dir.file(name) == stamp else { throw Blocked("File changed since selection.") }
         // The process walk is blocking. Independent reviews can run it off the store actor.
@@ -264,8 +336,9 @@ package actor CleanupExecutor: CleanupStore {
         guard let record = records[id] else { return "Selection expired." }
         reviewed.remove(id)
         do {
-            _ = try await validate(record)
-            guard records[id]?.stamp == record.stamp else { return "Selection expired." }
+            let generation = reviewGeneration
+            _ = try await validate(record, review: true)
+            guard !Task.isCancelled, generation == reviewGeneration, records[id]?.stamp == record.stamp else { return "Selection expired." }
             reviewed.insert(id)
             return nil
         } catch { return (error as? Blocked)?.reason ?? "Check failed." }
@@ -277,7 +350,7 @@ package actor CleanupExecutor: CleanupStore {
         do {
             let source = try await validate(record)
             guard !Task.isCancelled, records[id]?.stamp == record.stamp else { return "Cancelled." }
-            let name = record.file.name
+            let name = record.currentName
             let pin = openat(source.fd, name, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
             guard pin >= 0 else { throw Blocked("Unable to verify the selected file.") }
             defer { close(pin) }
@@ -287,23 +360,32 @@ package actor CleanupExecutor: CleanupStore {
                 try commit(record, from: source, operation: .remove)
             } else {
                 guard !exclusions.contains(home + "/.Trash/" + name) else { throw Blocked("Trash excluded in Settings.") }
-                let destination = try Directory(action == .trash ? home + "/.Trash" : record.originalFolder,
-                    device: record.stamp.device, inode: action == .restore ? record.originalParent : nil)
-                try commit(record, from: source, operation: .move(destination))
+                let destination: Directory
+                if action == .trash {
+                    guard let trash = try? Directory(home + "/.Trash", device: record.stamp.device) else {
+                        throw Blocked("Can’t access ~/.Trash. Check Full Disk Access in System Settings.")
+                    }
+                    destination = trash
+                } else {
+                    destination = try Directory(record.originalFolder, device: record.stamp.device, inode: record.originalParent)
+                }
+                let target = try destinationName(record.file.name, in: destination, trash: action == .trash)
+                try commit(record, from: source, operation: .move(destination, target))
                 #if DEBUG
                 afterMove?()
                 #endif
                 // A public path can already contain somebody else's file. Never move it back.
-                guard destination.stillAtPath, let moved = try? destination.file(name),
+                guard destination.stillAtPath, let moved = try? destination.file(target),
                       record.stamp.matchesMove(moved) else {
                     let folder = destination.currentPath ?? destination.path
-                    let issue = "Destination changed after the move. Check \(folder)/\(name)."
+                    let issue = "Destination changed after the move. Check \(folder)/\(target)."
                     records[id]?.recoveryIssue = issue
                     throw Blocked(issue)
                 }
                 record.stamp = moved
                 if action == .trash {
                     record.trashParent = destination.inode
+                    record.trashName = target
                     records[id] = record
                     reviewed.insert(id)
                     return nil
@@ -316,22 +398,34 @@ package actor CleanupExecutor: CleanupStore {
         } catch { return (error as? Blocked)?.reason ?? "Operation failed." }
     }
 
+    // Never overwrite. A racing arrival after this probe still fails RENAME_EXCL.
+    private func destinationName(_ name: String, in directory: Directory, trash: Bool) throws -> String {
+        var existing = stat()
+        if fstatat(directory.fd, name, &existing, AT_SYMLINK_NOFOLLOW) != 0 {
+            guard errno == ENOENT else { throw Blocked("Destination cannot be checked.") }
+            return name
+        }
+        guard trash else { throw Blocked("Destination already exists. Nothing overwritten.") }
+        let ext = (name as NSString).pathExtension
+        var stem = (name as NSString).deletingPathExtension
+        if stem.utf8.count > 200 { stem = String(stem.prefix(45)) }
+        if stem.utf8.count > 200 { stem = "DiskPulse" }
+        return stem + "-" + UUID().uuidString + "." + ext
+    }
+
     private enum Operation {
-        case move(Directory)
+        case move(Directory, String)
         case remove
     }
 
     // Only a private claim can be rolled back. Verify it before publishing to
     // Downloads or Trash, or permanently removing the selected file.
     private func commit(_ record: Record, from source: Directory, operation: Operation) throws {
-        let name = record.file.name
+        let name = record.currentName
         var paths = [record.file.path, source.path + "/" + name]
-        if case .move(let destination) = operation {
-            paths.append(destination.path + "/" + name)
-            var existing = stat()
-            guard fstatat(destination.fd, name, &existing, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else {
-                throw Blocked("Destination exists or cannot be checked. Nothing overwritten.")
-            }
+        if case .move(let destination, let target) = operation {
+            paths.append(destination.path + "/" + target)
+            paths.append(destination.path + "/" + record.file.name)
         }
         let folder = ".diskpulse-" + UUID().uuidString
         guard mkdirat(source.fd, folder, 0o700) == 0 else { throw Blocked("Can’t create a private working folder.") }
@@ -357,19 +451,17 @@ package actor CleanupExecutor: CleanupStore {
             #endif
             // For permanent removal, the kernel can check for busy files atomically.
             // Moves and older systems still need the second process walk after the claim.
-            var flags: Int32 = 0
-            #if compiler(>=6.4)
-            if #available(macOS 27, *), case .remove = operation { flags = AT_NODELETEBUSY }
-            #endif
+            let flags: Int32
+            if case .remove = operation { flags = removalFlags } else { flags = 0 }
             if flags == 0 { try Self.ensureIdle(holding.path + "/" + name) }
             let committed: Void? = try exclusions.allowing(paths) {
                 guard source.stillAtPath, holding.stillAtPath, (try? holding.file(name)) == captured else {
                     throw Blocked("File or folder changed during the move.")
                 }
                 switch operation {
-                case .move(let destination):
+                case .move(let destination, let target):
                     guard destination.stillAtPath else { throw Blocked("Destination folder changed.") }
-                    guard renameatx_np(holding.fd, name, destination.fd, name, UInt32(RENAME_EXCL)) == 0 else {
+                    guard renameatx_np(holding.fd, name, destination.fd, target, UInt32(RENAME_EXCL)) == 0 else {
                         throw Blocked(errno == EEXIST ? "Destination already exists. Nothing overwritten." : "Move denied or unavailable.")
                     }
                 case .remove:
@@ -385,7 +477,7 @@ package actor CleanupExecutor: CleanupStore {
     }
 
     private func rollBack(_ record: Record, _ source: Directory, _ holding: Directory, reason: String) -> Blocked {
-        let name = record.file.name
+        let name = record.currentName
         guard renameatx_np(holding.fd, name, source.fd, name, UInt32(RENAME_EXCL)) == 0 else {
             let location = holding.currentPath.map { "\($0)/\(name)" } ??
                 "the relocated folder \((holding.path as NSString).lastPathComponent) for \(name)"
@@ -394,7 +486,10 @@ package actor CleanupExecutor: CleanupStore {
             return Blocked(issue)
         }
         guard source.stillAtPath, let restored = try? source.file(name), record.stamp.matchesMove(restored) else {
-            return Blocked(reason + " The entry was moved back, but its identity or location changed.")
+            let folder = source.currentPath ?? source.path
+            let issue = reason + " The entry was moved back, but its identity or location changed. Check \(folder)/\(name)."
+            records[record.file.id]?.recoveryIssue = issue
+            return Blocked(issue)
         }
         // Only adopt the new ctime of the same object after a verified rollback.
         records[record.file.id]?.stamp = restored

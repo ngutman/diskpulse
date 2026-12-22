@@ -55,7 +55,8 @@ public final class RuleEngine: RuleClassifying, Sendable {
             location: DefaultRulePack.location(for: rulePath.lowercased()), cleanup: rule.cleanup,
             volume: node.volumeName, safetyNote: rule.note, apfsCaveat: notes.joined(separator: " "), flags: flags,
             attribution: observedProcess ?? ProcessAttribution(confidence: .pathOwner, ownerLabel: rule.software),
-            gitMetadata: git, modifiedAt: node.modifiedAt, isRemainder: node.displayName.hasSuffix(" · other"))
+            gitMetadata: git, modifiedAt: node.modifiedAt, isRemainder: node.displayName.hasSuffix(" · other"),
+            isDirectory: node.isDirectory)
     }
 
     public func classifyVolume(_ volume: APFSVolumeInfo) -> ClassifiedItem {

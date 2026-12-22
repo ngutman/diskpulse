@@ -248,6 +248,7 @@ private final class Walker {
     var visited = 0
     var allocated: Int64 = 0
     var entries = 0
+    private var extraCleanupRows = 0
 
     var retainSingles: Bool
     var singleInodesTracked = 0
@@ -258,7 +259,7 @@ private final class Walker {
         self.options = options
         self.retainSingles = options.retainInodes
         self.progress = progress
-        self.exclusions = options.excludedPrefixes.filter { !$0.isEmpty }.map {
+        self.exclusions = options.excludedPrefixes.filter { !$0.isEmpty }.map { $0.lowercased() }.map {
             $0.count > 1 && $0.hasSuffix("/") ? String($0.dropLast()) : $0
         }
         request.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
@@ -451,7 +452,8 @@ private final class Walker {
     }
 
     func excluded(_ path: String) -> Bool {
-        exclusions.contains { $0 == "/" || path == $0 || path.hasPrefix($0 + "/") }
+        let path = path.lowercased()
+        return exclusions.contains { $0 == "/" || path == $0 || path.hasPrefix($0 + "/") }
     }
 
     func isCloud(_ path: String) -> Bool {
@@ -482,7 +484,7 @@ private final class Walker {
         )
     }
 
-    func record(_ info: Metadata, path: String, name: String, cloud: Bool, separate: Bool, root: Bool = false) -> Totals {
+    func record(_ info: Metadata, path: String, name: String, cloud: Bool, separate: Bool, root: Bool = false, cleanupFolder: Bool = false) -> Totals {
         var totals = Totals(allocated: info.allocated, logical: info.logical, count: 1)
         if info.flags & UInt32(SF_DATALESS) != 0 || (cloud && info.allocated == 0 && info.logical > 0) {
             totals.placeholders = 1
@@ -511,7 +513,15 @@ private final class Walker {
             progress?(4096, allocated)
             allocated = 0
         }
-        let emit = separate && (totals.allocated >= options.minSeparateNodeBytes || root)
+        var emit = separate && (totals.allocated >= options.minSeparateNodeBytes || root)
+        // Keep the normal threshold everywhere else. Reuse metadata already in the walk,
+        // cap extra rows per worker, and charge each file to only one bucket.
+        if !emit, separate, cleanupFolder, extraCleanupRows < 512, info.links == 1,
+           totals.allocated > 0, !totals.flags.contains(.datalessCloud),
+           let location = CleanupCategory.location(path), CleanupCategory.accepts(location) {
+            emit = true
+            extraCleanupRows += 1
+        }
         let limit = options.maxTrackedLargeFiles
         let mutable = info.flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE) == 0
         let track = limit > 0 && mutable && totals.allocated > 0 && info.links <= 1 && !totals.flags.contains(.datalessCloud)
@@ -555,13 +565,16 @@ private final class Walker {
         let prefix = path == "/" ? "/" : path + "/"
         let opaque = depth > 0 && isOpaquePackage(name)
         let detail = !opaque && depth < options.maxDetailDepth
+        let cleanupFolder = (name == "Downloads" || name == "downloads" || name == "Build")
+            && CleanupCategory.location(path) != nil
         let childDepth = opaque ? options.maxDetailDepth + 1 : depth + 1
         let firstNode = nodes.count
         let singles = pending.singles.count, links = pending.links.count
         var total = Totals()
         var remainder = Totals()
         var directories: [(String, Metadata)] = []
-        let checkExclusions = exclusions.contains { $0.hasPrefix(prefix) }
+        let lowerPrefix = prefix.lowercased()
+        let checkExclusions = exclusions.contains { $0.hasPrefix(lowerPrefix) }
         func consume(_ name: String, _ error: Int32, _ bulk: Metadata?) throws {
             entries += 1
             if entries.isMultiple(of: 2048) {
@@ -583,7 +596,7 @@ private final class Walker {
                     directories.append((name, entry))
                 } else {
                     let before = nodes.count
-                    let file = record(entry, path: child, name: name, cloud: cloud, separate: detail)
+                    let file = record(entry, path: child, name: name, cloud: cloud, separate: detail, cleanupFolder: cleanupFolder)
                     total.add(file)
                     if nodes.count == before { remainder.add(file) }
                 }

@@ -55,7 +55,23 @@ struct DiskPulseApp: App {
         return AppViewModel(source: LiveDataSource())
     }()
 
+    private var quitMonitor: Any?
+
+    // Dock sends a Quit Apple event. AppKit otherwise rejects it before consulting
+    // applicationShouldTerminate while a document-modal sheet is open.
+    @objc private func handleQuit(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
+        model.requestQuit()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleQuit(_:reply:)),
+            forEventClass: AEEventClass(kCoreEventClass), andEventID: AEEventID(kAEQuitApplication))
+        quitMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.model.cleanup != nil, event.charactersIgnoringModifiers == "q",
+                  event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else { return event }
+            self.model.requestQuit()
+            return nil
+        }
         model.applyDockPolicy()
         if !model.openDashboardOnLaunch && !CommandLine.arguments.contains("--demo") {
             DispatchQueue.main.async {

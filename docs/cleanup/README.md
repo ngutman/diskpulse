@@ -55,3 +55,13 @@ Start with the installer path end to end. Package downloads and build logs are p
 - A path check followed by a separate path-based mutation leaves a race. Before enabling any backend, demonstrate a platform-supported operation that binds the action to the verified object or otherwise prevents substitution. Test parent renames and concurrent replacement. If a backend cannot meet this condition, keep that operation disabled. Verify Trash permissions on supported macOS versions before promising recovery.
 - The [architecture](../../ARCHITECTURE.md) and [safety gate](../../scripts/check.sh) currently protect a read-only app. Document the new permission boundary and update enforcement alongside the narrowly reviewed executor. Keep the ban everywhere else. No network, elevated privileges, command execution, automatic retries, path telemetry or persistent deletion queue.
 - Use deterministic in-memory doubles for unit, integration and fuzz runs. Test duplicate clicks, expired consent, blocked-only batches, mid-operation changes, permission loss, cancellation, partial failure, restore collisions and relaunch. Verify real operations only in a disposable environment with synthetic files. Exercise keyboard, VoiceOver, light/dark and narrow layouts. Run standard and release gates before native handoff.
+
+## Regression checks for the implemented flow
+
+Use a disposable guest and synthetic files for these checks. Record the guest OS, SIP and privacy settings. Never use a real Downloads folder or Trash for destructive tests.
+
+- Queue a small installer in Explore, close and reopen the picker, then replace the queued file. Its replacement must stay unchecked.
+- Mount a test image and review it with another installer. The image must be blocked. Disable write access to the guest Trash, review again and check that Move to Trash is disabled. Restore permissions before continuing.
+- Put a different file of the same name in Trash. Move the installer to Trash, verify the displayed unique location, then put it back. The unrelated file must keep its checksum. The restored row must show its original location.
+- Enable the Dock icon in Settings. Open the picker and choose Quit in the Dock menu. The process must exit. Repeat with Command-Q and menu bar Quit, including during review. If a write has started, let it finish or roll back before termination. Verify no automatic retry on launch.
+- Delete a disposable large file through the confirmation screen. Check the per-file result, the APFS reading and the refreshed Explore list. Verify every unselected fixture by checksum.

@@ -43,48 +43,8 @@ public struct ItemAction: Codable, Sendable, Identifiable, Hashable {
     }
 }
 
-public enum CleanupBlocker: String, Codable, Sendable, Hashable {
-    case readOnlyModeActive = "App is currently in read-only monitoring mode"
-    case openFileHandlesDetected = "Active process currently has open file handles"
-    case uncommittedGitChanges = "Repository has local changes or untracked files"
-    case systemManagedPath = "Path is managed by macOS and protected"
-    case sharedAPFSBlocks = "APFS clones or hard links may prevent reclaiming full size"
-    case localSnapshotsPresent = "Local APFS snapshots may pin deleted blocks"
-    case manageInsideOwningApp = "Use the owning application to avoid corrupting state"
-}
-
-public struct CleanupPreflightResult: Codable, Sendable, Hashable {
-    public let itemPath: String
-    public let estimatedMaxReclaimBytes: Int64
-    public let isExactReclaimCertain: Bool
-    public let blockers: [CleanupBlocker]
-    public let recommendedStrategy: String
-
-    public var isEligibleWhenCleanupEnabled: Bool {
-        !blockers.contains(.systemManagedPath) &&
-        !blockers.contains(.openFileHandlesDetected) &&
-        !blockers.contains(.uncommittedGitChanges) &&
-        !blockers.contains(.manageInsideOwningApp)
-    }
-
-    public init(
-        itemPath: String,
-        estimatedMaxReclaimBytes: Int64,
-        isExactReclaimCertain: Bool,
-        blockers: [CleanupBlocker],
-        recommendedStrategy: String
-    ) {
-        self.itemPath = itemPath
-        self.estimatedMaxReclaimBytes = estimatedMaxReclaimBytes
-        self.isExactReclaimCertain = isExactReclaimCertain
-        self.blockers = blockers
-        self.recommendedStrategy = recommendedStrategy
-    }
-}
-
 public protocol ItemActionProviding: Sendable {
     func actions(for item: ClassifiedItem, mode: MonitoringMode) -> [ItemAction]
-    func preflight(for item: ClassifiedItem, mode: MonitoringMode, localSnapshotCount: Int) -> CleanupPreflightResult
 }
 
 public struct DefaultItemActionProvider: ItemActionProviding {
@@ -155,40 +115,6 @@ public struct DefaultItemActionProvider: ItemActionProviding {
 
         // Only a fresh CleanupSession can offer actions on individual files.
         return result
-    }
-
-    public func preflight(for item: ClassifiedItem, mode: MonitoringMode, localSnapshotCount: Int) -> CleanupPreflightResult {
-        var blockers: [CleanupBlocker] = []
-        if mode == .readOnly { blockers.append(.readOnlyModeActive) }
-        if item.cleanup == .systemManaged { blockers.append(.systemManagedPath) }
-        if item.cleanup == .manageInApp { blockers.append(.manageInsideOwningApp) }
-        if item.attribution.confidence == .observedOpen { blockers.append(.openFileHandlesDetected) }
-        if item.gitMetadata?.hasLocalChangesHint == true { blockers.append(.uncommittedGitChanges) }
-        if item.flags.contains(.cloneHeavy) || item.flags.contains(.hardLinked) { blockers.append(.sharedAPFSBlocks) }
-        if localSnapshotCount > 0 { blockers.append(.localSnapshotsPresent) }
-
-        let exactCertain = !item.flags.contains(.cloneHeavy) &&
-            !item.flags.contains(.hardLinked) &&
-            !item.flags.contains(.sparse) &&
-            localSnapshotCount == 0
-
-        let strategy: String
-        switch item.cleanup {
-        case .manageInApp: strategy = "Manage or compact inside the owning app"
-        case .reviewProjects: strategy = "Verify git status, open handles, and PR merge state before removing"
-        case .reviewCaches: strategy = "Prune via owning tool or verify shared blocks first"
-        case .archiveOrOffload: strategy = "Verify backup or cloud sync, then offload or move to Trash"
-        case .keepByDefault: strategy = "Keep unless explicitly verified obsolete"
-        case .systemManaged, .unclassified: strategy = "Leave managed by macOS"
-        }
-
-        return CleanupPreflightResult(
-            itemPath: item.path,
-            estimatedMaxReclaimBytes: item.allocatedBytes,
-            isExactReclaimCertain: exactCertain,
-            blockers: blockers,
-            recommendedStrategy: strategy
-        )
     }
 
     private func owningApp(for item: ClassifiedItem) -> (name: String, bundleOrAppName: String)? {

@@ -51,7 +51,7 @@
       <br />
       <strong>🗺️ Multi-Lens Snapshot Explorer</strong>
       <br />
-      <sub>Drill by Purpose, Software, Location, Cleanup, or APFS Volume across List, Spatial Map, and Disk Tree.</sub>
+      <sub>Drill by Purpose, Software, Location, Advice, or APFS Volume across List, Spatial Map, and Disk Tree.</sub>
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/trends-dark.png" alt="DiskPulse Storage Trends" />
@@ -84,14 +84,14 @@
 
 ## Clean up space
 
-Select a file in **Explore → Items** and click **Add to cleanup** in the inspector. Keep browsing to add more, or click **Remove from cleanup** to undo a selection. The dashboard’s **Clean up** button shows the count and opens the picker. Only files you queued and DiskPulse can still verify start checked. Closing the picker clears the selection.
+Select a file in **Explore → Items** and click **Add to cleanup** in the inspector. Keep browsing to add more, or click **Remove from cleanup** to undo a selection. The dashboard’s **Clean up** button shows the count and opens the picker. Only files you queued and DiskPulse can still verify start checked. Closing before any file action keeps your Explore selections. Uncheck files or use **Clear selection** to remove them from the queue. The **Advice** view groups storage by general guidance.
 
 You can also open **Clean up** directly. It lists local disk images and flat installer packages directly in Downloads, Homebrew bottle downloads and Xcode build activity logs. System-managed simulator images stay protected. Check the full paths in **Review cleanup** before continuing.
 
-- **Move to Trash** keeps the files on disk. Use **Put back** in the same session to restore them, or delete only this batch permanently. Closing the sheet ends in-app recovery. DiskPulse never empties your entire Trash.
+- **Move to Trash** keeps the files on disk. Use **Put back** in the same session to restore them, or delete only this batch permanently. Closing the sheet ends in-app recovery. If a name already exists in Trash, DiskPulse uses a unique name and shows its location. Put back always requires the original name to be free. DiskPulse never empties your entire Trash.
 - If you stop a batch or a file cannot be restored or deleted from Trash, use **Review remaining…** before closing. DiskPulse rechecks unresolved files and requires a new confirmation for permanent deletion.
 - **Delete permanently** bypasses Trash when used directly. This requires a separate confirmation and cannot be undone. The results show net free-space change across the APFS container. Snapshots, shared blocks and other disk activity can affect the reading.
-- If macOS denies access to a folder or Trash, the operation can fail. DiskPulse never switches from a failed move to permanent deletion. Files in use, changed targets, links and cloud placeholders are excluded or skipped.
+- Review checks access to Trash. If it is unavailable, DiskPulse disables **Move to Trash** and explains how to check permissions. DiskPulse never switches from a failed move to permanent deletion. Files in use, changed targets, links and cloud placeholders are excluded or skipped.
 
 Try the workflow with synthetic data using `--demo`. Demo cleanup never touches your files.
 

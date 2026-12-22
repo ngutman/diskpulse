@@ -1,0 +1,4 @@
+module CleanupPlatform {
+    header "CleanupPlatform.h"
+    export *
+}

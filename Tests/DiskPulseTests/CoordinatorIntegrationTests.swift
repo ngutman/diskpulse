@@ -121,6 +121,45 @@ final class CoordinatorIntegrationTests: XCTestCase {
         throw NSError(domain: "CoordinatorIntegrationTests", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
+    func testCleanupRefreshesOnlyAffectedFoldersAndAPFS() async throws {
+        actor VirtualScanner: FileScanning {
+            var calls = [String]()
+            let home = NSHomeDirectory()
+            func scan(options: FileScanOptions, onProgress: (@Sendable (Int, Int64) -> Void)?) async throws -> ScanSummary {
+                calls.append(options.rootPath)
+                if calls.count > 1 { XCTAssertTrue(options.shallowDirectFilesOnly) }
+                let nodes = calls.count == 1 ? [
+                    ScannedNode(path: home + "/Downloads/Old.pkg", displayName: "Old.pkg",
+                                allocatedBytes: 4096, logicalBytes: 7, isDirectory: false),
+                    ScannedNode(path: home + "/Downloads/Keep", displayName: "Keep",
+                                allocatedBytes: 4096, logicalBytes: 7)
+                ] : []
+                return .init(startedAt: .now, completedAt: .now, rootPath: options.rootPath, nodes: nodes,
+                             totalAllocatedBytes: Int64(nodes.count * 4096), totalLogicalBytes: Int64(nodes.count * 7))
+            }
+            func probeFiles(paths: [String]) async -> [String: (allocatedBytes: Int64, logicalBytes: Int64, modifiedAt: Date?)] { [:] }
+        }
+        let scanner = VirtualScanner()
+        let volume = TestVolume()
+        let home = NSHomeDirectory()
+        let coordinator = DiskPulseCoordinator(volumeCollector: volume, scanner: scanner, watcher: TestWatcher(),
+            database: try StorageDatabase(path: ":memory:"), scanRoots: [home], incrementalScanInterval: 3600)
+        await coordinator.refreshNow()
+        let before = await volume.fullCount
+        let file = CleanupFile(category: .installers, path: "~/Downloads/Old.pkg", bytes: 4096, modified: .now)
+        await coordinator.refreshAfterCleanup([file, file])
+        let state = try await waitForState(coordinator) { state in
+            !state.items.contains { $0.path == home + "/Downloads/Old.pkg" }
+        }
+        XCTAssertTrue(state.items.contains { $0.path == home + "/Downloads/Keep" })
+        let calls = await scanner.calls
+        XCTAssertEqual(calls.count, 3)
+        XCTAssertEqual(Set(calls.dropFirst()), [home + "/Downloads", home + "/.Trash"])
+        let polls = await volume.fullCount
+        XCTAssertGreaterThan(polls, before)
+        await coordinator.stop()
+    }
+
     func testLiveFileGrowthAlertReportAndStop() async throws {
         let root = try temporaryDirectory()
         let file = root.appendingPathComponent("watched.bin")

@@ -34,7 +34,12 @@ struct ExploreView: View {
                                 ScrollView {
                                     LazyVStack(spacing: 2) {
                                         ForEach(groups) { group in
-                                            StorageRow(title: group.title, subtitle: group.item?.software ??
+                                            StorageRow(title: group.title, subtitle: group.item.map { item in
+                                                if let pick = CleanupCategory.candidate(item), model.cleanupQueue[pick.path] != nil {
+                                                    return "✓ Queued · " + item.software
+                                                }
+                                                return item.software
+                                            } ??
                                                 "\(group.itemCount) \(group.itemCount == 1 ? "item" : "items")",
                                                 category: group.dominantPurpose, bytes: group.allocatedBytes,
                                                 delta: group.deltaBytes, selected: group.id == current?.id,
@@ -106,7 +111,7 @@ struct ExploreView: View {
 
     private var controls: some View {
         HStack(spacing: 10) {
-            Choices(options: ExploreDimension.allCases, selection: $model.dimension, pills: true) { $0.rawValue }
+            Choices(options: ExploreDimension.allCases, selection: $model.dimension, pills: true) { $0 == .cleanup ? "Advice" : $0.rawValue }
                 .onChange(of: model.dimension) {
                     if model.mode == .tree { model.mode = .list }
                 }

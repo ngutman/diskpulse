@@ -127,8 +127,7 @@ enum ScanPacing: String, CaseIterable {
             if clean != excludedPaths { excludedPaths = clean }
             if clean != oldValue {
                 cleanup?.updateExclusions(clean)
-                draftCleanup?.exclusions.update(clean)
-                cleanupQueue = cleanupQueue.filter { draftCleanup?.exclusions.contains($0.key) != true }
+                draft?.updateExclusions(clean)
             }
             UserDefaults.standard.set(clean, forKey: Self.excludedPathsKey)
             syncMonitoringSettings()
@@ -155,8 +154,12 @@ enum ScanPacing: String, CaseIterable {
     var cleanup: CleanupSession? {
         get { activeCleanup }
         set {
-            guard activeCleanup?.busy != true, !terminating, quitAfterDismissal == nil else { return }
-            if activeCleanup !== newValue { activeCleanup?.beginShutdown() }
+            guard activeCleanup?.canDismiss != false, !terminating, quitAfterDismissal == nil else { return }
+            if let current = activeCleanup, current !== newValue {
+                current.beginShutdown()
+                draft?.retain(current.retainedQueue)
+                if draft?.files.isEmpty == true { draft = nil }
+            }
             activeCleanup = newValue
         }
     }
@@ -175,6 +178,9 @@ enum ScanPacing: String, CaseIterable {
         Task {
             await session.waitForCompletion()
             activeCleanup = nil
+            // A closed or miniaturized parent may never deliver SwiftUI's onDismiss.
+            try? await Task.sleep(for: .seconds(1))
+            cleanupDidDismiss()
         }
     }
 
@@ -184,41 +190,32 @@ enum ScanPacing: String, CaseIterable {
         terminate()
     }
 
-    private var draftCleanup: CleanupExecutor?
-    private(set) var cleanupQueue = [String: CleanupFile]()
-    private(set) var addingToCleanup = Set<String>()
+    private let makeCleanupStore: () -> any CleanupStore
+    private var draft: CleanupDraft?
+    var cleanupQueue: [String: CleanupFile] { draft?.files ?? [:] }
+    var addingToCleanup: Set<String> { draft?.adding ?? [] }
+
+    private func cleanupDraft() -> CleanupDraft {
+        if let draft { return draft }
+        let created = CleanupDraft(store: makeCleanupStore(), exclusions: excludedPaths)
+        draft = created
+        return created
+    }
 
     func toggleCleanup(_ item: ClassifiedItem) async -> String? {
-        guard !terminating, quitAfterDismissal == nil, cleanup == nil,
-              let path = CleanupCategory.candidate(item)?.path,
-              addingToCleanup.insert(path).inserted else { return nil }
-        defer { addingToCleanup.remove(path) }
-        if cleanupQueue.removeValue(forKey: path) != nil { return nil }
-        let file: CleanupFile?
-        if source is LiveDataSource {
-            let executor = draftCleanup ?? CleanupExecutor(excludedPaths: excludedPaths)
-            draftCleanup = executor
-            file = await executor.queue(item)
-            guard draftCleanup === executor, !terminating, !executor.exclusions.contains(path) else { return nil }
-        } else {
-            file = CleanupDemo.sample.files.first { $0.path == path }
-        }
-        guard let file else { return "File changed or unavailable. Refresh Explore and try again." }
-        cleanupQueue[path] = file
-        return nil
+        guard !terminating, quitAfterDismissal == nil, cleanup == nil else { return nil }
+        return await cleanupDraft().toggle(item)
     }
 
     func openCleanup(_ category: CleanupCategory? = nil) {
         guard !terminating, quitAfterDismissal == nil, cleanup == nil, addingToCleanup.isEmpty else { return }
-        let first = CleanupCategory.allCases.first { kind in cleanupQueue.values.contains { $0.category == kind } }
-        let store: any CleanupStore
-        if source is LiveDataSource {
-            store = draftCleanup ?? CleanupExecutor(excludedPaths: excludedPaths)
-        } else { store = CleanupDemo() }
-        cleanup = CleanupSession(store: store, category: category ?? first ?? .installers,
-                                 queued: Set(cleanupQueue.values.map(\.id)))
-        draftCleanup = nil
-        cleanupQueue.removeAll()
+        let queue = cleanupDraft()
+        let first = CleanupCategory.allCases.first { kind in queue.files.values.contains { $0.category == kind } }
+        cleanup = CleanupSession(store: queue.store, category: category ?? first ?? .installers,
+                                 queued: Set(queue.files.values.map(\.id))) { [weak self] files in
+            guard let source = self?.source as? LiveDataSource else { return }
+            Task { await source.refreshAfterCleanup(files) }
+        }
     }
 
     var showingCoverage = false
@@ -253,8 +250,12 @@ enum ScanPacing: String, CaseIterable {
     static let gitInspectionKey = "diskpulse.monitoring.gitInspection"
     static let redactExportsKey = "diskpulse.privacy.redactExports"
 
-    init(source: any DiskPulseDataSource, diagnosticsEnabled: Bool? = nil) {
+    init(source: any DiskPulseDataSource, diagnosticsEnabled: Bool? = nil,
+         cleanupStore: (() -> any CleanupStore)? = nil) {
         self.source = source
+        if let cleanupStore { makeCleanupStore = cleanupStore }
+        else if source is LiveDataSource { makeCleanupStore = { CleanupExecutor(excludedPaths: []) } }
+        else { makeCleanupStore = { CleanupDemo() } }
         let defaults = UserDefaults.standard
         let verboseFlag = CommandLine.arguments.contains("--verbose-diagnostics")
         self.appearance = Appearance(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
@@ -293,39 +294,7 @@ enum ScanPacing: String, CaseIterable {
     /// Rejects relative paths, control characters, `..` traversal, foreign-user `~name` paths,
     /// root `/`, `/System/Volumes/Data`, `/System`, `/Users`, and bare home `~`.
     static func normalizeExcludedPath(_ raw: String, homeDirectory: String = NSHomeDirectory()) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              trimmed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
-            return nil
-        }
-        guard trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") else { return nil }
-        let rawComponents = trimmed.split(separator: "/")
-        guard !rawComponents.contains("..") else { return nil }
-
-        let home = (homeDirectory as NSString).standardizingPath
-        let expanded: String
-        if trimmed.hasPrefix("~/") {
-            let suffix = String(trimmed.dropFirst(2))
-            expanded = home + "/" + suffix
-        } else {
-            expanded = trimmed
-        }
-        var standardized = (expanded as NSString).standardizingPath
-        if standardized.count > 1 && standardized.hasSuffix("/") {
-            standardized.removeLast()
-        }
-        let dataPrefix = "/System/Volumes/Data"
-        if standardized == dataPrefix { return nil }
-        if standardized.hasPrefix(dataPrefix + "/") {
-            standardized = String(standardized.dropFirst(dataPrefix.count))
-            if standardized.isEmpty { return nil }
-        }
-        let forbidden: Set<String> = ["/", "/System", "/Users", dataPrefix, home]
-        guard standardized.hasPrefix("/"), !forbidden.contains(standardized) else { return nil }
-        if standardized.hasPrefix(home + "/") {
-            return "~/" + String(standardized.dropFirst(home.count + 1))
-        }
-        return standardized
+        StorageExclusion.normalized(raw, homeDirectory: homeDirectory)
     }
 
     static func sanitizeExcludedPaths(_ raw: [String], homeDirectory: String = NSHomeDirectory()) -> [String] {
@@ -586,7 +555,7 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
                 cleanup: tier, volume: volume, safetyNote: note ?? tier.defaultGuidance, apfsCaveat: caveat, flags: flags,
                 attribution: .init(confidence: process != nil ? .observedOpen :
                     (volume != "Data" || purpose == .unattributed ? .volumeTelemetry : .pathOwner),
-                    processName: process, ownerLabel: owner))
+                    processName: process, ownerLabel: owner), isDirectory: false)
             records.append(item)
             for window in TimeWindow.allCases {
                 let delta = gb(change[window] ?? 0)

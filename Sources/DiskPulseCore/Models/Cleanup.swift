@@ -24,18 +24,36 @@ package enum CleanupCategory: String, CaseIterable, Sendable {
 
     /// Match only the exact directory layouts enumerated by discovery.
     package static func candidate(_ item: ClassifiedItem, home: String = NSHomeDirectory()) -> (category: Self, path: String)? {
-        guard !item.isRemainder, !item.path.hasSuffix("/"), item.allocatedBytes > 0,
+        guard item.isDirectory == false, !item.isRemainder, !item.path.hasSuffix("/"), item.allocatedBytes > 0,
               item.flags.intersection([.hardLinked, .datalessCloud, .permissionLimited, .gitWorktree]).isEmpty,
               let location = location(item.path, home: home) else { return nil }
+        return accepts(location) ? location : nil
+    }
+
+    package static func accepts(_ location: (category: Self, path: String)) -> Bool {
         let prefix = "~/" + location.category.root + "/"
         let parts = location.path.dropFirst(prefix.count)
             .split(separator: "/", omittingEmptySubsequences: false)
-        guard let name = parts.last, location.category.allows(String(name)) else { return nil }
+        guard let name = parts.last, location.category.allows(String(name)) else { return false }
         if location.category == .logs {
             guard parts.count == 4, parts[0].contains("-"), safeName(String(parts[0])),
-                  parts[1] == "Logs", parts[2] == "Build" else { return nil }
-        } else if parts.count != 1 { return nil }
-        return location
+                  parts[1] == "Logs", parts[2] == "Build" else { return false }
+        } else if parts.count != 1 { return false }
+        return true
+    }
+
+    package static func protectionReason(_ item: ClassifiedItem) -> String? {
+        if item.flags.contains(.datalessCloud) { return "Cloud placeholders are protected." }
+        if item.flags.contains(.hardLinked) { return "Files with multiple links are protected." }
+        if item.flags.contains(.gitWorktree) { return "Git worktrees are protected." }
+        if item.flags.contains(.permissionLimited) { return "Access is limited. This item can’t be verified." }
+        if item.cleanup == .systemManaged { return "Managed by macOS. Unavailable for cleanup." }
+        if item.cleanup == .manageInApp { return "App-managed item. Unavailable for cleanup." }
+        if location(item.path) != nil {
+            if item.isDirectory == true || item.isRemainder { return "Only individual files can be added." }
+            return "This file type or location isn’t eligible for cleanup."
+        }
+        return nil
     }
 
     package static func safeName(_ name: String) -> Bool {
@@ -67,6 +85,10 @@ package struct CleanupFile: Identifiable, Sendable, Equatable {
     package let path: String
     package let bytes: Int64
     package let modified: Date
+    package var project: String? {
+        guard category == .logs else { return nil }
+        return path.split(separator: "/").dropLast(3).last.map(String.init)
+    }
     package var name: String { (path as NSString).lastPathComponent }
 
     package init(category: CleanupCategory, path: String, bytes: Int64, modified: Date) {
@@ -109,11 +131,11 @@ package final class CleanupExclusions: Sendable {
     }
 
     private func expanded(_ path: String) -> String {
-        (path.hasPrefix("~/") ? home + path.dropFirst() : path).lowercased()
+        StorageExclusion.absolute(path, home: home).lowercased()
     }
 
     package func update(_ values: [String]) {
-        let normalized = values.map(expanded)
+        let normalized = values.map { expanded(StorageExclusion.normalized($0, homeDirectory: home) ?? $0) }
         paths.withLock { $0 = normalized }
     }
 
@@ -134,11 +156,26 @@ package final class CleanupExclusions: Sendable {
 
 package protocol CleanupStore: Actor {
     nonisolated var exclusions: CleanupExclusions { get }
+    func queue(_ item: ClassifiedItem) async -> CleanupFile?
+    func unqueue(_ id: UUID)
     func discover() -> CleanupInventory
+    func trashIssue() -> String?
+    func invalidateReview()
+    func requiresRecovery(_ id: UUID) -> Bool
+    func trashPath(_ id: UUID) -> String?
     /// Records an approved identity only for the current review. Returns the reason when blocked.
     func check(_ id: UUID) async -> String?
     func perform(_ action: CleanupAction, id: UUID) async -> String?
     func reading() async -> CleanupReading?
+}
+
+// In-memory simulations have no system Trash or outstanding file authorizations.
+extension CleanupStore {
+    package func unqueue(_ id: UUID) {}
+    package func trashIssue() -> String? { nil }
+    package func invalidateReview() {}
+    package func requiresRecovery(_ id: UUID) -> Bool { false }
+    package func trashPath(_ id: UUID) -> String? { nil }
 }
 
 package struct CleanupReading: Sendable {

@@ -146,14 +146,16 @@ struct ItemInspectorView: View {
                     .buttonStyle(GlassButton(primary: !queued))
                     .disabled(model.addingToCleanup.contains(pick.path))
                     if queued {
-                        Button("Review…") { model.openCleanup(pick.category) }.buttonStyle(GlassButton(primary: true))
+                        Button("Open cleanup…") { model.openCleanup(pick.category) }.buttonStyle(GlassButton(primary: true))
                     }
                 }
-            } else if let location = CleanupCategory.location(item.path) {
-                Button("Clean up…") { model.openCleanup(location.category) }.buttonStyle(GlassButton())
-            } else if item.cleanup == .manageInApp {
-                Label("App-managed item · Unavailable for cleanup", systemImage: "lock")
-                    .font(.caption).foregroundStyle(t.sub)
+            } else if let location = CleanupCategory.location(item.path), location.path == "~/" + location.category.root,
+                      item.isDirectory == true || item.isRemainder {
+                Button("Browse \(location.category.rawValue.lowercased())…") { model.openCleanup(location.category) }
+                    .buttonStyle(GlassButton())
+            } else if let reason = CleanupCategory.protectionReason(item) {
+                Label(reason, systemImage: "lock").font(.caption).foregroundStyle(t.sub)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

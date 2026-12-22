@@ -24,6 +24,13 @@ private actor MemoryCleanup: CleanupStore {
         self.failing = failing
     }
 
+    private var waitingToQueue: CheckedContinuation<Void, Never>?
+    var isQueuePaused: Bool { waitingToQueue != nil }
+    func resumeQueue() { waitingToQueue?.resume(); waitingToQueue = nil }
+    func queue(_ item: ClassifiedItem) async -> CleanupFile? {
+        if paused { await withCheckedContinuation { waitingToQueue = $0 } }
+        return files.first { $0.path == item.path }
+    }
     func discover() -> CleanupInventory { CleanupDemo.sample }
     func check(_ id: UUID) async -> String? {
         checks += 1
@@ -315,7 +322,7 @@ private actor MemoryCleanup: CleanupStore {
         }
     }
 
-    func testExploreQueueIsEditableAndTransfersOnce() async throws {
+    func testExploreQueueSurvivesDismissalUntilActionOrDeselection() async throws {
         let model = AppViewModel(source: DemoDataSource())
         let items = model.source.items.filter { CleanupCategory.candidate($0) != nil }
         XCTAssertEqual(items.count, 2)
@@ -333,10 +340,84 @@ private actor MemoryCleanup: CleanupStore {
         XCTAssertTrue(session.simulated)
         XCTAssertEqual(session.selected.map(\.path), Array(items.dropFirst()).map(\.path))
         XCTAssertTrue(session.ready.isEmpty)
-        XCTAssertTrue(model.cleanupQueue.isEmpty)
+        XCTAssertEqual(model.cleanupQueue.count, 1)
         model.cleanup = nil
         model.openCleanup()
+        let reopened = try XCTUnwrap(model.cleanup)
+        XCTAssertEqual(reopened.selected, session.selected)
+        XCTAssertTrue(reopened.ready.isEmpty)
+        reopened.clear()
+        model.cleanup = nil
+        XCTAssertTrue(model.cleanupQueue.isEmpty)
+        model.openCleanup()
         XCTAssertTrue(model.cleanup?.selected.isEmpty == true)
+    }
+
+    func testQueueExclusionsRevokeInFlightAndDemoPicks() async throws {
+        let store = MemoryCleanup()
+        let model = AppViewModel(source: DemoDataSource(), cleanupStore: { store })
+        let item = try XCTUnwrap(model.source.items.first { $0.path == "~/Downloads/Studio-4.1.dmg" })
+        let queue = CleanupDraft(store: store, exclusions: [])
+        await store.configure(paused: true)
+        let add = Task { await queue.toggle(item) }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await !store.isQueuePaused && ContinuousClock.now < deadline { await Task.yield() }
+        queue.updateExclusions(["/System/Volumes/Data" + NSHomeDirectory() + "/downloads/"])
+        await store.resumeQueue()
+        let error = await add.value
+        XCTAssertNotNil(error)
+        XCTAssertTrue(queue.files.isEmpty)
+        let demo = CleanupDraft(store: CleanupDemo(), exclusions: [])
+        _ = await demo.toggle(item)
+        XCTAssertEqual(demo.files.count, 1)
+        demo.updateExclusions(["~/Downloads"])
+        XCTAssertTrue(demo.files.isEmpty)
+        let blocked = await demo.toggle(item)
+        XCTAssertEqual(blocked, "Excluded in Settings.")
+    }
+
+    func testProtectedAndDirectoryItemsAreNotOffered() throws {
+        let engine = RuleEngine()
+        for suffix in ["tvOS", "xrOS", "iOS", "watchOS"] {
+            let path = "/System/Volumes/Data/System/Library/AssetsV2/com_apple_MobileAsset_\(suffix)SimulatorRuntime/A.dmg"
+            let item = engine.classify(node: ScannedNode(path: path, displayName: "A.dmg", allocatedBytes: 4096,
+                                                         logicalBytes: 7, isDirectory: false))
+            XCTAssertNil(CleanupCategory.candidate(item))
+            XCTAssertNotNil(CleanupCategory.protectionReason(item))
+            XCTAssertTrue(item.safetyNote.contains("Xcode"))
+        }
+        let bundle = engine.classify(node: ScannedNode(path: "~/Downloads/Bundle.pkg", displayName: "Bundle.pkg",
+                                                       allocatedBytes: 4096, logicalBytes: 7, isDirectory: true))
+        XCTAssertNil(CleanupCategory.candidate(bundle))
+        XCTAssertNotNil(CleanupCategory.protectionReason(bundle))
+        let path = "~/Library/Developer/Xcode/DerivedData/Tool-abc/Logs/Build/" + UUID().uuidString + ".xcactivitylog"
+        let log = engine.classify(node: ScannedNode(path: path, displayName: "Report", allocatedBytes: 4096,
+                                                    logicalBytes: 7, isDirectory: false))
+        XCTAssertEqual(CleanupCategory.candidate(log)?.category, .logs)
+        XCTAssertFalse(log.safetyNote.contains("runtime"))
+    }
+
+    func testQuitDrainsCheckingAndFallsBackWithoutDismissal() async throws {
+        let model = AppViewModel(source: DemoDataSource())
+        let store = MemoryCleanup()
+        let session = CleanupSession(store: store)
+        model.cleanup = session
+        await session.load()
+        session.toggle(try XCTUnwrap(session.inventory.files.first?.id))
+        await store.configure(paused: true)
+        let review = Task { await session.review() }
+        while await store.checks == 0 { await Task.yield() }
+        var quits = 0
+        model.requestQuit { quits += 1 }
+        await Task.yield()
+        XCTAssertTrue(model.cleanup === session)
+        await store.resumeChecks()
+        await review.value
+        let deadline = ContinuousClock.now + .seconds(3)
+        while quits == 0 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        model.cleanupDidDismiss()
+        XCTAssertEqual(quits, 1)
+        XCTAssertTrue(session.ready.isEmpty)
     }
 
     func testCleanupReadingUsesPhysicalContainerSpace() throws {

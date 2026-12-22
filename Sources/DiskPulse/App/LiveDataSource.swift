@@ -91,6 +91,10 @@ import UserNotifications
         subscription = nil
     }
 
+    func refreshAfterCleanup(_ files: [CleanupFile]) async {
+        await engine.value.refreshAfterCleanup(files)
+    }
+
     func refreshNow() async { await engine.value.refreshNow() }
     func resetBaseline() async { await engine.value.resetBaseline() }
     func updateAlertRule(_ rule: AlertRule) async { await engine.value.updateAlertRule(rule) }

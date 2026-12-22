@@ -27,7 +27,7 @@ struct CleanupView: View {
                 Text(title).font(.system(size: 18, weight: .semibold))
                 Spacer()
                 if session.simulated { Text("Simulation · No files affected").badge(t.accent) }
-                if !session.busy && session.step != .confirming {
+                if session.canDismiss && session.step != .confirming {
                     Button { dismiss() } label: { Image(systemName: "xmark.circle.fill").font(.title3) }
                         .buttonStyle(.plain).foregroundStyle(t.sub).accessibilityLabel("Close cleanup")
                 }
@@ -58,7 +58,7 @@ struct CleanupView: View {
                 .padding(.horizontal, 18).frame(height: 66).background(t.chrome)
         }
         .frame(width: 768, height: 542).monospacedDigit().foregroundStyle(t.ink).background(t.base)
-        .interactiveDismissDisabled(session.busy || session.step == .confirming)
+        .interactiveDismissDisabled(!session.canDismiss || session.step == .confirming)
         .task { await session.load() }
         .onChange(of: session.step) { acknowledged = false }
     }
@@ -72,8 +72,8 @@ struct CleanupView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Categories").captionStyle(t.muted).padding(.bottom, 6)
                 ForEach(CleanupCategory.allCases, id: \.self) { category in
-                    let files = session.inventory.files.filter { $0.category == category }
-                    let checked = files.filter { session.selection.contains($0.id) }.count
+                    let files = session.groups[category] ?? []
+                    let checked = session.counts[category] ?? 0
                     Button { session.category = category } label: {
                         HStack(spacing: 10) {
                             Image(systemName: category.symbol).font(.title3).foregroundStyle(.white)
@@ -97,7 +97,7 @@ struct CleanupView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text(session.category.rawValue).font(.headline)
                 Text("~/" + session.category.root).font(.system(size: 11, design: .monospaced)).foregroundStyle(t.sub)
-                let files = session.inventory.files.filter { $0.category == session.category }
+                let files = session.groups[session.category] ?? []
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(session.inventory.notices, id: \.self) { notice in
@@ -111,6 +111,9 @@ struct CleanupView: View {
                                                  set: { _ in session.toggle(file.id) })) {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 4) {
+                                        if let project = file.project {
+                                            Text(project).font(.caption).foregroundStyle(t.accent).lineLimit(1)
+                                        }
                                         Text(file.name).fontWeight(.medium).lineLimit(2).truncationMode(.middle)
                                         Text("Modified \(file.modified.formatted(date: .abbreviated, time: .omitted))")
                                             .font(.caption).foregroundStyle(t.sub)
@@ -140,6 +143,9 @@ struct CleanupView: View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
                 Text(file.path).font(.system(size: 12, design: .monospaced)).fixedSize(horizontal: false, vertical: true)
+                if let path = session.trashPaths[file.id], path != "~/.Trash/" + file.name {
+                    Text("Trash location · " + path).font(.caption).foregroundStyle(t.sub)
+                }
                 Text(description).font(.caption).foregroundStyle(session.issues[file.id] == nil ? t.sub : t.warning)
             }
             Spacer()
@@ -148,15 +154,27 @@ struct CleanupView: View {
     }
 
     private var details: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        LazyVStack(alignment: .leading, spacing: 12) {
             switch session.step {
             case .review:
                 if session.ready.isEmpty { Text("No files passed the check.").font(.headline) }
                 else {
                     guidance("Delete permanently", "Skip Trash and remove these files now. This can’t be undone. You’ll confirm the exact files next.")
-                    guidance("Move to Trash", "Keep the option to restore these files. They still take up space until permanently deleted.")
+                    if let issue = session.trashIssue {
+                        guidance("Move to Trash unavailable", issue, warning: true)
+                        if issue.contains("Full Disk Access") {
+                            Button("Open Full Disk Access settings") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                        }
+                    } else {
+                        guidance("Move to Trash", "You can put files back in this session. A duplicate name gets a unique suffix in Trash.")
+                    }
                 }
             case .confirming:
+                Toggle("I understand this can’t be undone", isOn: $acknowledged).toggleStyle(.checkbox)
                 guidance("This can’t be undone", trash ?
                     "Only these files from this cleanup will be permanently deleted from Trash. Original paths are shown below." :
                     "These files will be deleted immediately, bypassing Trash. Check every path before continuing.", warning: true)
@@ -204,7 +222,8 @@ struct CleanupView: View {
     }
 
     @ViewBuilder private var controls: some View {
-        let files = session.step == .choose ? session.selected : session.step == .finished ? session.succeeded : session.ready
+        let files = session.step == .choose ? session.summaryFiles : session.step == .finished ?
+            session.succeeded.filter { session.issues[$0.id] == nil } : session.ready
         if !session.busy {
             VStack(alignment: .leading, spacing: 3) {
                 Text("\(count(files)) · \(size(CleanupFile.total(files)))").fontWeight(.semibold)
@@ -214,7 +233,7 @@ struct CleanupView: View {
         }
         Spacer()
         switch session.step {
-        case .loading: EmptyView()
+        case .loading: Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
         case .checking, .working: Button("Stop") { session.stop() }.disabled(session.stopping)
         case .choose:
             if !files.isEmpty { Button("Clear selection") { session.clear() }.buttonStyle(.plain) }
@@ -227,12 +246,12 @@ struct CleanupView: View {
             } else {
                 Button("Back") { session.back() }.buttonStyle(GlassButton())
                 Button("Move to Trash") { Task { await session.execute(.trash) } }
-                    .buttonStyle(GlassButton()).disabled(files.isEmpty)
+                    .buttonStyle(GlassButton(primary: session.trashIssue == nil))
+                    .disabled(files.isEmpty || session.trashIssue != nil)
             }
             Button("Delete permanently…") { session.confirmDeletion() }
-                .buttonStyle(GlassButton(primary: true)).disabled(files.isEmpty)
+                .buttonStyle(GlassButton()).disabled(files.isEmpty)
         case .confirming:
-            Toggle("I understand this can’t be undone", isOn: $acknowledged).toggleStyle(.checkbox)
             Button("Cancel") { session.back() }.keyboardShortcut(.cancelAction)
             Button("Delete \(count(files)) permanently", role: .destructive) {
                 Task { await session.execute(trash ? .deleteFromTrash : .delete) }
@@ -265,8 +284,8 @@ private extension CleanupCategory {
     var advice: String {
         switch self {
         case .installers: "Keep any installers you need offline. Confirm you have another copy before deleting one."
-        case .packages: "Homebrew may need to download these cached packages again. Installed packages stay in place."
-        case .logs: "Deleting logs loses build history. Project sources, app archives and signing assets stay in place."
+        case .packages: "Homebrew may need to download a bottle again. Existing cache links may stop working."
+        case .logs: "Xcode may still list deleted reports in its history. Project sources, archives and signing assets stay in place."
         }
     }
 }

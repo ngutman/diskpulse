@@ -7,6 +7,14 @@ final class CleanupSession: Identifiable {
     enum Step { case loading, choose, checking, review, confirming, working, trash, finished }
     private let store: any CleanupStore
     private let queued: Set<UUID>
+    private let didChange: ([CleanupFile]) -> Void
+    private(set) var trashIssue: String?
+    private(set) var trashPaths = [UUID: String]()
+    private(set) var groups = [CleanupCategory: [CleanupFile]]()
+    private(set) var counts = [CleanupCategory: Int]()
+    private var byID = [UUID: CleanupFile]()
+    private var checkingTask: Task<Void, Never>?
+    private var loadingTask: Task<CleanupInventory, Never>?
     let simulated: Bool
     var category: CleanupCategory
     private(set) var step = Step.loading
@@ -27,15 +35,24 @@ final class CleanupSession: Identifiable {
     private(set) var measuring = false
     var busy: Bool { step == .working || step == .checking || step == .loading }
     var selected: [CleanupFile] { inventory.files.filter { selection.contains($0.id) } }
+    var summaryFiles: [CleanupFile] { selection.compactMap { byID[$0] } }
+    var canDismiss: Bool { !busy || step == .loading }
+    var retainedQueue: Set<UUID> {
+        guard operation == nil else { return [] }
+        return step == .loading ? queued : queued.intersection(selection)
+    }
     var change: Int64? { after?.change(since: before) }
 
-    init(store: any CleanupStore, category: CleanupCategory = .installers, queued: Set<UUID> = []) {
+    init(store: any CleanupStore, category: CleanupCategory = .installers, queued: Set<UUID> = [],
+         didChange: @escaping ([CleanupFile]) -> Void = { _ in }) {
+        self.didChange = didChange
         self.store = store
         self.queued = queued
         self.category = category
         simulated = store is CleanupDemo
         if simulated {
             inventory = CleanupDemo.sample
+            filterExcluded()
             selectQueuedFiles()
             step = .choose
         }
@@ -50,20 +67,32 @@ final class CleanupSession: Identifiable {
     }
 
     func load() async {
-        guard step == .loading else { return }
-        inventory = await store.discover()
+        guard !closing, step == .loading, loadingTask == nil else { return }
+        let task = Task { [store] in await store.discover() }
+        loadingTask = task
+        defer { loadingTask = nil; drain() }
+        let result = await task.value
+        guard !closing, !task.isCancelled else { return }
+        inventory = result
         filterExcluded()
         selectQueuedFiles()
         step = .choose
     }
 
     private func selectQueuedFiles() {
+        defer { indexFiles() }
         guard !queued.isEmpty else { return }
         selection = queued.intersection(inventory.files.map(\.id))
         if selection.count != queued.count {
             inventory.notices.append("Some queued files changed or are unavailable. They were left unselected.")
         }
         inventory.files = selected + inventory.files.filter { !selection.contains($0.id) }
+    }
+
+    private func indexFiles() {
+        groups = Dictionary(grouping: inventory.files, by: \.category)
+        byID = Dictionary(uniqueKeysWithValues: inventory.files.map { ($0.id, $0) })
+        counts = Dictionary(grouping: summaryFiles, by: \.category).mapValues(\.count)
     }
 
     private func filterExcluded() {
@@ -79,6 +108,7 @@ final class CleanupSession: Identifiable {
         ready.removeAll()
         if pendingTrash.isEmpty {
             filterExcluded()
+            indexFiles()
             let notice = "Exclusions changed. Review your selection again."
             if !inventory.notices.contains(notice) { inventory.notices.append(notice) }
             if step != .checking { step = .choose }
@@ -88,13 +118,16 @@ final class CleanupSession: Identifiable {
     }
 
     func toggle(_ id: UUID) {
-        guard step == .choose, inventory.files.contains(where: { $0.id == id }) else { return }
-        if !selection.insert(id).inserted { selection.remove(id) }
+        guard step == .choose, let file = byID[id] else { return }
+        let added = selection.insert(id).inserted
+        if !added { selection.remove(id) }
+        counts[file.category, default: 0] += added ? 1 : -1
     }
 
     func clear() {
         guard step == .choose else { return }
         selection.removeAll()
+        counts.removeAll()
     }
 
     func review() async {
@@ -114,12 +147,21 @@ final class CleanupSession: Identifiable {
         progress = 0
         total = files.count
         stopping = false
+        defer { checkingTask = nil; drain() }
+        let task = Task { await runChecks(files, fromTrash: fromTrash) }
+        checkingTask = task
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
+
+    private func runChecks(_ files: [CleanupFile], fromTrash: Bool) async {
+        await store.invalidateReview()
+        if !fromTrash { trashIssue = await store.trashIssue() }
         var checkedIssues = issues
         // Bound simultaneous process walks. Reassemble the original review order below.
         await withTaskGroup(of: (UUID, String?).self) { group in
             var remaining = files.makeIterator()
             for _ in 0..<min(files.count, 4) {
-                guard let file = remaining.next() else { break }
+                guard !Task.isCancelled, let file = remaining.next() else { break }
                 group.addTask { [store] in (file.id, await store.check(file.id)) }
             }
             for await (id, message) in group {
@@ -132,6 +174,7 @@ final class CleanupSession: Identifiable {
             }
         }
         if stopping || Task.isCancelled {
+            await store.invalidateReview()
             ready.removeAll()
             step = fromTrash ? .finished : .choose
             return
@@ -156,52 +199,65 @@ final class CleanupSession: Identifiable {
 
     func stop() {
         if step == .working || step == .checking { stopping = true }
+        checkingTask?.cancel()
     }
 
     func beginShutdown() {
         closing = true
+        loadingTask?.cancel()
         stop()
     }
 
     func waitForCompletion() async {
-        guard step == .working else { return }
+        guard step == .working || checkingTask != nil || loadingTask != nil else { return }
         await withCheckedContinuation { drainWaiters.append($0) }
+    }
+
+    private func drain() {
+        for waiter in drainWaiters { waiter.resume() }
+        drainWaiters.removeAll()
     }
 
     func execute(_ action: CleanupAction) async {
         guard !closing, !ready.isEmpty else { return }
         switch (step, action) {
-        case (.review, .trash), (.trash, .restore): break
+        case (.review, .trash) where trashIssue == nil: break
+        case (.trash, .restore): break
         case (.confirming, .delete) where operation == nil: break
         case (.confirming, .deleteFromTrash) where !pendingTrash.isEmpty: break
         default: return
         }
         // Consume consent before suspending. A second click cannot enter this batch.
         step = .working
-        defer {
-            for waiter in drainWaiters { waiter.resume() }
-            drainWaiters.removeAll()
-        }
+        defer { drain() }
         operation = action
         let batch = ready
         succeeded.removeAll()
         progress = 0
         total = batch.count
         stopping = false
-        if action.permanent { before = await store.reading() }
+        var recovery = [CleanupFile]()
+        if action.permanent { after = nil; before = await store.reading() }
         for file in batch {
             if stopping || Task.isCancelled { issues[file.id] = "Not attempted"; continue }
-            if let error = await store.perform(action, id: file.id) { issues[file.id] = error }
-            else { succeeded.append(file) }
+            if let error = await store.perform(action, id: file.id) {
+                issues[file.id] = error
+                if await store.requiresRecovery(file.id) { recovery.append(file) }
+            } else {
+                succeeded.append(file)
+                if action == .trash { trashPaths[file.id] = await store.trashPath(file.id) }
+            }
             progress += 1
         }
         if action == .trash {
             pendingTrash = succeeded
         } else if action.fromTrash {
-            let completed = Set(succeeded.map(\.id))
+            let completed = Set((succeeded + recovery).map(\.id))
             pendingTrash.removeAll { completed.contains($0.id) }
+            for id in completed { trashPaths[id] = nil }
         }
-        if action.permanent { after = await store.reading() }
+        if action.permanent && progress > 0 { after = await store.reading() }
+        if !succeeded.isEmpty || !recovery.isEmpty { didChange(succeeded + recovery) }
         ready = action == .trash && !stopping ? succeeded : []
         step = ready.isEmpty ? .finished : .trash
     }
@@ -226,6 +282,10 @@ actor CleanupDemo: CleanupStore {
         .init(category: .logs, path: "~/Library/Developer/Xcode/DerivedData/Studio-demo/Logs/Build/demo.xcactivitylog", bytes: 800_000_000, modified: daysAgo(60))
     ])
     private var free: Int64 = 320_000_000_000
+    func queue(_ item: ClassifiedItem) -> CleanupFile? {
+        guard let path = CleanupCategory.candidate(item)?.path, !exclusions.contains(path) else { return nil }
+        return Self.sample.files.first { $0.path == path }
+    }
     func discover() -> CleanupInventory { Self.sample }
     func check(_ id: UUID) -> String? { nil }
     func perform(_ action: CleanupAction, id: UUID) -> String? {

@@ -135,7 +135,7 @@ fi
 step "3/6 Opt-in cleanup, zero-network & architecture boundaries"
 
 rg_must_be_empty "Disallowed network or destructive filesystem API found in Sources/." \
-  -n -e '\b(URLSession|NWConnection|CFStreamCreatePair|removeItem|trashItem|unlink|rmdir|removefile|rename|renameat|moveItem|replaceItemAt)\b' Sources
+  -n -e '\b(URLSession|NWConnection|CFStreamCreatePair|removeItem|trashItem|unlink|rmdir|removefile|rename|renameat|moveItem|replaceItemAt|replaceItem|recycle|exchangedata|truncate|ftruncate)\b' Sources
 
 # Only the opt-in executor may move files or remove its verified private entries.
 CLEANUP_EXECUTOR=Sources/DiskPulseCore/Engine/CleanupExecutor.swift
