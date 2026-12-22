@@ -134,7 +134,7 @@
 git clone https://github.com/ngutman/diskpulse.git
 cd diskpulse
 
-# Run the test suite (67 unit, integration, regression & fuzz tests)
+# Run the test suite (unit, integration, regression & fuzz tests)
 swift test
 
 # Build & sign standalone DiskPulse.app
