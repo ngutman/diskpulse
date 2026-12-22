@@ -609,4 +609,56 @@ final class CoreRegressionTests: XCTestCase {
         XCTAssertEqual(summary.nodes.count, 1)
         XCTAssertEqual(summary.nodes.first?.path, root.path)
     }
+
+    func testSparseDeltasAndPermissionChangedClassification() {
+        let unchanged = RuleEngine(inspectGit: false).classify(node: .init(
+            path: "/Users/alice/stable", displayName: "stable", allocatedBytes: 500, logicalBytes: 500
+        ))
+        let grown = RuleEngine(inspectGit: false).classify(node: .init(
+            path: "/Users/alice/grown", displayName: "grown", allocatedBytes: 900, logicalBytes: 900
+        ))
+        let baseline: [String: Int64] = [
+            unchanged.id: 500,
+            grown.id: 400,
+            "/Users/alice/Pictures/Photos Library.photoslibrary": 38_000_000_000
+        ]
+        let limited = [PermissionLimitedEntry(path: "/Users/alice/Pictures/Photos Library.photoslibrary", errnoCode: EPERM, isLikelyFDAFixable: true)]
+        let sparse = DeltaEngine.computeDeltas(
+            current: [unchanged, grown],
+            baseline: baseline,
+            window: .h2,
+            permissionLimitedPaths: limited,
+            includeUnchanged: false
+        )
+        XCTAssertFalse(sparse.contains { $0.id == unchanged.id }, "Sparse mode must omit 0-byte unchanged rows")
+        XCTAssertEqual(sparse.first { $0.id == grown.id }?.deltaBytes, 500)
+        let restricted = sparse.first { $0.id == "/Users/alice/Pictures/Photos Library.photoslibrary" }
+        XCTAssertEqual(restricted?.item.purpose, .unattributed)
+        XCTAssertEqual(restricted?.item.software, "Permission changed")
+        XCTAssertTrue(restricted?.item.flags.contains(.permissionLimited) == true)
+    }
+
+    func testResetBaselineClearsDeltasWhilePreservingTrends() async throws {
+        let root = try temporaryDirectory()
+        let file = root.appendingPathComponent("grow.bin")
+        try Data(repeating: 1, count: 4096).write(to: file)
+        let db = try StorageDatabase(path: ":memory:")
+        let coordinator = DiskPulseCoordinator(database: db, scanRoots: [root.path])
+        await coordinator.start()
+        for _ in 0..<200 {
+            if let s = await coordinator.currentState, !s.isScanning, s.lastSuccessfulScanAt != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        // Grow file and refresh so delta is non-zero
+        try Data(repeating: 2, count: 65_536).write(to: file)
+        await coordinator.refreshNow()
+        let beforeReset = await coordinator.currentState
+        XCTAssertFalse((beforeReset?.deltasByWindow[.h2] ?? []).isEmpty)
+
+        await coordinator.resetBaseline()
+        let afterReset = await coordinator.currentState
+        XCTAssertTrue((afterReset?.deltasByWindow[.h2] ?? []).isEmpty, "Reset baseline must clear prior deltas")
+        XCTAssertFalse((afterReset?.trendPointsByWindow[.d30] ?? []).isEmpty, "Reset baseline must preserve volume trend history")
+        await coordinator.stop()
+    }
 }

@@ -23,6 +23,7 @@ import DiskPulseCore
     var inventoryRevision: Int { get }
 
     func refreshNow() async
+    func resetBaseline() async
     func updateAlertRule(_ rule: AlertRule) async
     func addAlertRule(_ rule: AlertRule) async
     func snoozeAlert(ruleId: String, minutes: Int) async
@@ -121,6 +122,7 @@ enum DashboardTab: String, CaseIterable {
     }
 
     var topMovers: [DeltaEntry] { inventory.topMovers }
+    var accountingAdjustments: [DeltaEntry] { inventory.accountingAdjustments }
     var net: Int64 { inventory.net }
     var capacityGroups: [StorageGroup] { inventory.capacityGroups }
     var filteredExploreItems: [ClassifiedItem] { exploration.items }
@@ -177,11 +179,14 @@ enum DashboardTab: String, CaseIterable {
             self.changes = changes
         }
 
-        lazy var topMovers = changes.filter { $0.deltaBytes != 0 }.sorted {
+        lazy var topMovers = changes.filter { $0.deltaBytes != 0 && $0.item.purpose != .unattributed }.sorted {
             if $0.deltaBytes.magnitude == $1.deltaBytes.magnitude {
                 return $0.item.allocatedBytes > $1.item.allocatedBytes
             }
             return $0.deltaBytes.magnitude > $1.deltaBytes.magnitude
+        }
+        lazy var accountingAdjustments = changes.filter { $0.deltaBytes != 0 && $0.item.purpose == .unattributed }.sorted {
+            $0.deltaBytes.magnitude > $1.deltaBytes.magnitude
         }
         lazy var net = changes.reduce(Int64(0)) { $0 + $1.deltaBytes }
         lazy var deltaByID = Dictionary(changes.map { ($0.id, $0.deltaBytes) }, uniquingKeysWith: +)
@@ -372,6 +377,8 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
             capacityInUseBytes: snapshot.capacityInUseBytes, strictFreeBytes: snapshot.strictFreeBytes,
             availableImportantBytes: snapshot.availableImportantBytes, volumes: snapshot.volumes)
     }
+
+    func resetBaseline() async {}
 
     func updateAlertRule(_ rule: AlertRule) async {
         guard let index = alertRules.firstIndex(where: { $0.id == rule.id }) else { return }

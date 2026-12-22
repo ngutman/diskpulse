@@ -69,6 +69,7 @@ public actor DiskPulseCoordinator {
     private var session: UUID?
     private var watching = false
     private var timer: Task<Void, Never>?
+    private var incrementalWakeTask: Task<Void, Never>?
     private var worker: Task<Void, Never>?
     private var isRunningFullScan = false
     private var pendingFullScan = false
@@ -81,7 +82,10 @@ public actor DiskPulseCoordinator {
     private var lastDriftRescanAt: Date?
     private let driftRescanCooldown: TimeInterval
     private let persistenceInterval: TimeInterval
-    private var lastInventoryPersistAt = Date.distantPast
+    private let incrementalScanInterval: TimeInterval
+    private var lastIncrementalScanAt = Date.distantPast
+    private var lastBucketPersistAt = Date.distantPast
+    private var lastItemsPersistAt = Date.distantPast
     private var lastPersistedUsedBytes: Int64?
     private var lastVolumePersistAt = Date.distantPast
     private var lastVolumePersistedUsedBytes: Int64?
@@ -132,13 +136,16 @@ public actor DiskPulseCoordinator {
         databasePath: String = DiskPulseCoordinator.defaultAppSupportPath,
         driftRescanCooldown: TimeInterval = 900,
         persistenceInterval: TimeInterval? = nil,
+        incrementalScanInterval: TimeInterval? = nil,
         diagnostics: DiagnosticsRecorder = DiagnosticsRecorder(),
         retrySleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.driftRescanCooldown = driftRescanCooldown
-        // Coalesce on-disk SQLite writes to 5 minutes to protect SSD write endurance;
-        // in-memory injected test databases default to immediate persistence.
-        self.persistenceInterval = persistenceInterval ?? (database == nil && databasePath != ":memory:" ? 300 : 0)
+        let isProductionOnDisk = database == nil && databasePath != ":memory:"
+        // Coalesce on-disk SQLite writes to 5 minutes and incremental FSEvent rescans
+        // to 12 seconds in production to keep idle CPU <1% and SSD writes minimal.
+        self.persistenceInterval = persistenceInterval ?? (isProductionOnDisk ? 300 : 0)
+        self.incrementalScanInterval = incrementalScanInterval ?? (isProductionOnDisk ? 12 : 0)
         self.diagnostics = diagnostics
         self.databasePath = database == nil ? (databasePath as NSString).expandingTildeInPath : nil
         self.retrySleep = retrySleep
@@ -161,6 +168,7 @@ public actor DiskPulseCoordinator {
 
     deinit {
         retry?.cancel()
+        incrementalWakeTask?.cancel()
         worker?.cancel()
         timer?.cancel()
         watcher.stop()
@@ -250,6 +258,8 @@ public actor DiskPulseCoordinator {
         watching = false
         timer?.cancel()
         timer = nil
+        incrementalWakeTask?.cancel()
+        incrementalWakeTask = nil
         retry?.cancel()
         worker?.cancel()
         worker = nil
@@ -270,7 +280,8 @@ public actor DiskPulseCoordinator {
                 try $0.saveCurrentItems(items)
                 try $0.saveBucketSnapshot(timestamp: now, items: items)
                 savedItems = items
-                lastInventoryPersistAt = now
+                lastBucketPersistAt = now
+                lastItemsPersistAt = now
             }
         }
         if let container {
@@ -288,6 +299,25 @@ public actor DiskPulseCoordinator {
             enqueueFullScan()
         }
         await worker?.value
+    }
+
+    /// Re-anchors What Changed baselines to the current snapshot without deleting
+    /// volume trend history (useful after granting new folder permissions).
+    public func resetBaseline() async {
+        guard !items.isEmpty else { return }
+        let now = Date()
+        stored {
+            try $0.clearBucketHistory(before: now)
+            try $0.saveBucketSnapshot(timestamp: now, items: items)
+            lastBucketPersistAt = now
+        }
+        diagnostics.record(category: .persistence, summary: "Baseline reset to current snapshot")
+        computeDeltas(now)
+        inventoryVersion += 1
+        lastDeltaVersion = inventoryVersion
+        lastDeltaComputedAt = now
+        evaluateAlerts(now)
+        publish()
     }
 
     public func updateAlertRule(_ rule: AlertRule) {
@@ -404,8 +434,41 @@ public actor DiskPulseCoordinator {
         // ignore replayed history events so we don't immediately start a redundant
         // second full scan the moment startup completes.
         if lastReconciled == nil && isRunningFullScan { return }
-        if batch.requiresFullRescan { pendingFullScan = true }
-        else { pendingRoots.formUnion(paths) }
+        if batch.requiresFullRescan {
+            incrementalWakeTask?.cancel()
+            incrementalWakeTask = nil
+            pendingFullScan = true
+            startWorker()
+        } else {
+            pendingRoots.formUnion(paths)
+            scheduleIncrementalWorker(session: id)
+        }
+    }
+
+    private func scheduleIncrementalWorker(session id: UUID) {
+        guard worker == nil else { return }
+        if incrementalScanInterval <= 0 {
+            startWorker()
+            return
+        }
+        let elapsed = Date().timeIntervalSince(lastIncrementalScanAt)
+        let remaining = incrementalScanInterval - elapsed
+        if remaining <= 0 {
+            incrementalWakeTask?.cancel()
+            incrementalWakeTask = nil
+            startWorker()
+            return
+        }
+        guard incrementalWakeTask == nil else { return }
+        incrementalWakeTask = Task(priority: .utility) { [weak self] in
+            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            await self?.fireIncrementalWake(session: id)
+        }
+    }
+
+    private func fireIncrementalWake(session id: UUID) {
+        incrementalWakeTask = nil
+        guard session == id, !Task.isCancelled, pendingFullScan || !pendingRoots.isEmpty else { return }
         startWorker()
     }
 
@@ -481,6 +544,7 @@ public actor DiskPulseCoordinator {
                                                   expectedRootDevice: full ? nil : index.devices[root])
                     options.retainInodes = !shallowOnly
                     options.shallowDirectFilesOnly = shallowOnly
+                    options.parallelize = full
                     // Foundation exposes these system aliases even after resolving
                     // temporaryDirectory. Validate the physical path, keeping stable UI IDs.
                     if root.under("/var", "/tmp", "/etc") { options.filesystemRoot = "/private" + target }
@@ -534,6 +598,7 @@ public actor DiskPulseCoordinator {
                     diagnostics.recordFullScan(files: completedFiles, bytes: completedBytes, durationSec: seconds)
                     targetCooldownUntil.removeAll()
                 } else {
+                    lastIncrementalScanAt = Date()
                     diagnostics.recordIncrementalScan(targets: targets, files: completedFiles, bytes: completedBytes, durationMs: seconds * 1000)
                     // Pace heavy/chatty incremental targets so background CPU stays near zero.
                     if seconds >= 0.25 || completedFiles >= 5_000 {
@@ -725,7 +790,7 @@ public actor DiskPulseCoordinator {
         container = snapshot
         let volShift = lastVolumePersistedUsedBytes.map { abs(snapshot.capacityInUseBytes - $0) } ?? Int64.max
         let volInterval = persistenceInterval > 0 ? min(60, persistenceInterval) : 0
-        if volInterval <= 0 || volShift >= 4_000_000 || date.timeIntervalSince(lastVolumePersistAt) >= volInterval {
+        if volInterval <= 0 || volShift >= 50_000_000 || date.timeIntervalSince(lastVolumePersistAt) >= volInterval {
             stored { try $0.saveContainerSample(snapshot) }
             lastVolumePersistAt = date
             lastVolumePersistedUsedBytes = snapshot.capacityInUseBytes
@@ -787,15 +852,22 @@ public actor DiskPulseCoordinator {
         }
         if persist && (inventoryChanged || lastReconciled != currentState?.coverage.lastReconciledAt) && (items != savedItems || lastReconciled != currentState?.coverage.lastReconciledAt) {
             let usedShift = lastPersistedUsedBytes.map { abs(container.capacityInUseBytes - $0) } ?? Int64.max
-            let due = forcePersist || persistenceInterval <= 0 || usedShift >= 50_000_000
-                || now.timeIntervalSince(lastInventoryPersistAt) >= persistenceInterval
-            if due {
+            let bucketDue = forcePersist || persistenceInterval <= 0 || usedShift >= 500_000_000
+                || now.timeIntervalSince(lastBucketPersistAt) >= persistenceInterval
+            let itemsDue = forcePersist || persistenceInterval <= 0
+                || now.timeIntervalSince(lastItemsPersistAt) >= max(3600, persistenceInterval * 12)
+            if bucketDue || itemsDue {
                 stored {
-                    try $0.saveCurrentItems(items)
-                    try $0.saveBucketSnapshot(timestamp: now, items: items)
-                    savedItems = items
-                    lastInventoryPersistAt = now
-                    lastPersistedUsedBytes = container.capacityInUseBytes
+                    if itemsDue {
+                        try $0.saveCurrentItems(items)
+                        savedItems = items
+                        lastItemsPersistAt = now
+                    }
+                    if bucketDue {
+                        try $0.saveBucketSnapshot(timestamp: now, items: items)
+                        lastBucketPersistAt = now
+                        lastPersistedUsedBytes = container.capacityInUseBytes
+                    }
                 }
             }
         }
@@ -817,8 +889,14 @@ public actor DiskPulseCoordinator {
             let omitted = baseline?.timestamp.flatMap { stamp in
                 stored { try $0.loadOmittedBucketBytes(at: stamp) } ?? nil
             }
-            deltas[window] = DeltaEngine.computeDeltas(current: items, baseline: baseline?.bytesById ?? [:],
-                                                       window: window, omittedBytes: omitted)
+            deltas[window] = DeltaEngine.computeDeltas(
+                current: items,
+                baseline: baseline?.bytesById ?? [:],
+                window: window,
+                omittedBytes: omitted,
+                permissionLimitedPaths: index.limited,
+                includeUnchanged: false
+            )
         }
     }
 

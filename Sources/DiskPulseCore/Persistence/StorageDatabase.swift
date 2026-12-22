@@ -106,6 +106,13 @@ public final class StorageDatabase: StoragePersisting, @unchecked Sendable {
         }
     }
 
+    public func clearBucketHistory(before timestamp: Date) throws {
+        try lock.withLock {
+            try run("DELETE FROM bucket_history WHERE timestamp < ?", [.date(timestamp)])
+            baselineCache.removeAll()
+        }
+    }
+
     public func loadBaselineBytes(window: TimeWindow, now: Date) throws -> [String: Int64] {
         try loadBaselineWithTimestamp(window: window, now: now).bytesById
     }

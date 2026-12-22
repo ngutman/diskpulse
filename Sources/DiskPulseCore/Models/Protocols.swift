@@ -22,6 +22,9 @@ public struct FileScanOptions: Sendable {
     /// When true, enumerate only direct regular files inside `rootPath` without
     /// recursing into subdirectories (used for FSEvents on mega-parent folders).
     var shallowDirectFilesOnly = false
+    /// Use multi-worker TaskGroup parallelism for full volume walks; disable for
+    /// small incremental subtree rescans to avoid thread-pool churn.
+    var parallelize = true
 
     public init(
         rootPath: String,
@@ -139,9 +142,11 @@ public protocol StoragePersisting: Sendable {
     func saveTrendAnnotation(_ annotation: TrendAnnotation) throws
     func loadTrendAnnotations(window: TimeWindow, now: Date) throws -> [TrendAnnotation]
     func compactOldSamples(now: Date) throws
+    func clearBucketHistory(before timestamp: Date) throws
 }
 
 public extension StoragePersisting {
+    func clearBucketHistory(before timestamp: Date) throws {}
     func loadOmittedBucketBytes(at timestamp: Date) throws -> Int64? { nil }
 
     func loadBaselineWithTimestamp(window: TimeWindow, now: Date) throws -> (bytesById: [String: Int64], timestamp: Date?) {

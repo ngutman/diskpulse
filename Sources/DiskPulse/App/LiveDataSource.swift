@@ -92,6 +92,7 @@ import UserNotifications
     }
 
     func refreshNow() async { await engine.value.refreshNow() }
+    func resetBaseline() async { await engine.value.resetBaseline() }
     func updateAlertRule(_ rule: AlertRule) async { await engine.value.updateAlertRule(rule) }
     func addAlertRule(_ rule: AlertRule) async { await engine.value.addAlertRule(rule) }
     func snoozeAlert(ruleId: String, minutes: Int) async {

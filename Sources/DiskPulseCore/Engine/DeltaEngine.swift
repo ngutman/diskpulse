@@ -8,16 +8,27 @@ public struct TrendMetrics: Sendable {
 }
 
 public enum DeltaEngine {
-    public static func computeDeltas(current: [ClassifiedItem], baseline: [String: Int64], window: TimeWindow,
-                                     omittedBytes: Int64? = nil) -> [DeltaEntry] {
+    public static func computeDeltas(
+        current: [ClassifiedItem],
+        baseline: [String: Int64],
+        window: TimeWindow,
+        omittedBytes: Int64? = nil,
+        permissionLimitedPaths: [PermissionLimitedEntry] = [],
+        includeUnchanged: Bool = true
+    ) -> [DeltaEntry] {
         // No recorded baseline on first launch. Do not report the entire SSD as new growth.
         var missing = baseline
         var outside: Int64 = 0
-        var result = current.map { item in
+        var result: [DeltaEntry] = []
+        result.reserveCapacity(includeUnchanged ? current.count : 32)
+        for item in current {
             let recorded = missing.removeValue(forKey: item.id)
             if omittedBytes != nil && recorded == nil { outside += item.allocatedBytes }
             let previous = recorded ?? (baseline.isEmpty || omittedBytes != nil ? item.allocatedBytes : 0)
-            return DeltaEntry(item: item, window: window, deltaBytes: item.allocatedBytes - previous, previousBytes: previous)
+            let delta = item.allocatedBytes - previous
+            if includeUnchanged || delta != 0 {
+                result.append(DeltaEntry(item: item, window: window, deltaBytes: delta, previousBytes: previous))
+            }
         }
         // The tail has a known total but no individual history. Keep current
         // allocations on their real rows and expose only the aggregate change.
@@ -32,14 +43,34 @@ public enum DeltaEngine {
                 attribution: ProcessAttribution(confidence: .shortLivedUnknown, ownerLabel: "Previous snapshot"))
             result.append(DeltaEntry(item: item, window: window, deltaBytes: outside - omittedBytes, previousBytes: omittedBytes))
         }
-        // A disappeared bucket offsets growth. It may have moved, merged or become inaccessible.
+        let limitedNormalized = permissionLimitedPaths.map { RuleEngine.normalizedPath($0.path).lowercased() }
+        // A disappeared bucket offsets growth. Check whether it became permission-limited
+        // (e.g. after a TCC/signing change) rather than actually deleted.
         for (id, previous) in missing where previous != 0 {
+            let normalizedID = RuleEngine.normalizedPath(id).lowercased()
+            let becameRestricted = !limitedNormalized.isEmpty && limitedNormalized.contains { limited in
+                normalizedID == limited || normalizedID.under(limited) || limited.under(normalizedID)
+            }
             let item = ClassifiedItem(
-                id: id, name: (id as NSString).lastPathComponent, path: id, allocatedBytes: 0, logicalBytes: 0,
-                purpose: .otherData, software: "Previous snapshot", location: "Previous snapshot", cleanup: .unclassified,
-                volume: "Unknown", safetyNote: "Absent from the latest scan. A missing item does not confirm deletion.",
-                apfsCaveat: "A change in permissions or grouping can also account for this difference.",
-                attribution: ProcessAttribution(confidence: .shortLivedUnknown, ownerLabel: "Previous snapshot"))
+                id: id,
+                name: (id as NSString).lastPathComponent,
+                path: id,
+                allocatedBytes: 0,
+                logicalBytes: 0,
+                purpose: becameRestricted ? .unattributed : .otherData,
+                software: becameRestricted ? "Permission changed" : "Previous snapshot",
+                location: becameRestricted ? "Coverage" : "Previous snapshot",
+                cleanup: .unclassified,
+                volume: "Unknown",
+                safetyNote: becameRestricted
+                    ? "This folder became unreadable since the baseline snapshot due to macOS folder permissions. It was not deleted — grant access in Coverage or reset the baseline."
+                    : "Absent from the latest scan. A missing item does not confirm deletion.",
+                apfsCaveat: becameRestricted
+                    ? "Unreadable bytes moved into Data volume difference (Unattributed) rather than being freed."
+                    : "A change in permissions or grouping can also account for this difference.",
+                flags: becameRestricted ? [.permissionLimited] : [],
+                attribution: ProcessAttribution(confidence: .shortLivedUnknown,
+                                                ownerLabel: becameRestricted ? "Permission limited" : "Previous snapshot"))
             result.append(DeltaEntry(item: item, window: window, deltaBytes: -previous, previousBytes: previous))
         }
         return result.sorted {

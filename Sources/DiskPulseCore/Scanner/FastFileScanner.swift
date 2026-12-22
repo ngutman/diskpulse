@@ -601,7 +601,7 @@ private final class Walker {
         // the Users worker. Feed home subdirectories back to the same pool.
         let splitHome = options.rootPath == "/System/Volumes/Data" && depth <= 2
             && path.under("/System/Volumes/Data/Users") && depth < options.maxDetailDepth
-        if depth == 0 || splitHome {
+        if (depth == 0 && (options.parallelize || options.shallowDirectFilesOnly)) || splitHome {
             if depth == 0 && options.shallowDirectFilesOnly {
                 openedRoot = true
                 rootRemainder = remainder
@@ -630,9 +630,9 @@ private final class Walker {
         }
         // The output is a partition: never emit a directory total alongside its own descendants.
         if nodes.count == firstNode {
-            if depth <= options.maxDetailDepth && (
+            if depth == 0 || (depth <= options.maxDetailDepth && (
                 (options.retainInodes && (depth == 1 || (depth == 3 && path.hasPrefix("/System/Volumes/Data/Users/"))) && total.count > 0)
-                || total.allocated >= options.minSeparateNodeBytes) {
+                || total.allocated >= options.minSeparateNodeBytes)) {
                 emitBucket(path, name: name, info: info, totals: total, singles: singles, links: links)
             }
         } else if remainder.count > 0 {

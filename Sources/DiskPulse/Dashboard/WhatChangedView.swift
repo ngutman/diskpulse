@@ -3,31 +3,91 @@ import DiskPulseCore
 
 struct WhatChangedView: View {
     let model: AppViewModel
+    @Environment(\.tahoe) private var t
+    @State private var showAccounting = false
 
     var body: some View {
         let movers = model.topMovers
-        let selected = movers.first { $0.id == model.selectedMover } ?? movers.first
+        let adjustments = model.accountingAdjustments
+        let all = movers + (showAccounting ? adjustments : [])
+        let selected = all.first { $0.id == model.selectedMover } ?? movers.first ?? (showAccounting ? adjustments.first : nil)
+        let significantShift = adjustments.contains {
+            $0.item.flags.contains(.permissionLimited) || $0.deltaBytes.magnitude >= 100_000_000
+        }
         InspectorSplit(content: {
             VStack(spacing: 9) {
                 PaneHeading(title: "Top movers · Last \(model.windowLabel)", columns: "On disk     ·     Δ")
-                if movers.isEmpty {
+                if movers.isEmpty && !significantShift {
                     ContentUnavailableView("No changes yet", systemImage: "waveform.path",
                         description: Text("Changes will appear as new samples arrive."))
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 3) {
-                            ForEach(movers) { entry in
-                                Button { model.selectedMover = entry.id } label: {
-                                    StorageRow(title: entry.item.name, subtitle: entry.item.software + " · " + entry.item.cleanup.rawValue,
-                                        category: entry.item.purpose, bytes: entry.item.allocatedBytes,
-                                        delta: entry.deltaBytes, selected: selected?.id == entry.id)
-                                }.buttonStyle(.plain)
+                            if movers.isEmpty {
+                                Text("No individual file or folder changes recorded in this window.")
+                                    .font(.system(size: 12)).foregroundStyle(t.sub)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 10).padding(.vertical, 8)
+                            } else {
+                                ForEach(movers) { entry in
+                                    Button { model.selectedMover = entry.id } label: {
+                                        StorageRow(title: entry.item.name, subtitle: entry.item.software + " · " + entry.item.cleanup.rawValue,
+                                            category: entry.item.purpose, bytes: entry.item.allocatedBytes,
+                                            delta: entry.deltaBytes, selected: selected?.id == entry.id)
+                                    }.buttonStyle(.plain)
+                                }
+                            }
+                            if significantShift {
+                                accountingCard(adjustments, selected: selected)
+                                    .padding(.top, 8)
                             }
                         }
                     }
                 }
             }
         }, inspector: selected.map { ItemInspectorView(model: model, item: $0.item, delta: $0.deltaBytes) })
+    }
+
+    private func accountingCard(_ adjustments: [DeltaEntry], selected: DeltaEntry?) -> some View {
+        let permissionItems = adjustments.filter { $0.item.flags.contains(.permissionLimited) }
+        let headline = permissionItems.isEmpty
+            ? "Coverage & APFS accounting shift"
+            : "Folder permissions changed (\(permissionItems.count) unreadable since baseline)"
+        let detail = permissionItems.isEmpty
+            ? "Reconciliation or outside-top-500 accounting changed without matching individual file edits."
+            : "Protected folders moved into Unattributed rather than being deleted. Grant access in Coverage or reset the baseline."
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: permissionItems.isEmpty ? "info.circle" : "lock.shield")
+                    .foregroundStyle(permissionItems.isEmpty ? t.sub : t.warning)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(headline).font(.system(size: 12, weight: .semibold))
+                    Text(detail).font(.system(size: 11)).foregroundStyle(t.sub)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+            }
+            HStack(spacing: 8) {
+                Button("View Coverage") { model.showingCoverage = true }.buttonStyle(GlassButton())
+                Button("Reset Baseline") { Task { await model.source.resetBaseline() } }.buttonStyle(GlassButton())
+                Spacer()
+                Button(showAccounting ? "Hide details" : "Show \(adjustments.count) accounting rows") {
+                    showAccounting.toggle()
+                }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(t.accent)
+            }
+            if showAccounting {
+                ForEach(adjustments) { entry in
+                    Button { model.selectedMover = entry.id } label: {
+                        StorageRow(title: entry.item.name, subtitle: entry.item.software,
+                            category: entry.item.purpose, bytes: entry.item.allocatedBytes,
+                            delta: entry.deltaBytes, selected: selected?.id == entry.id)
+                    }.buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(10)
+        .panel(t.surface, border: permissionItems.isEmpty ? t.line : t.warning.opacity(0.32))
     }
 }
 
