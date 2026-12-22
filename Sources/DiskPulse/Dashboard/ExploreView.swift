@@ -144,7 +144,8 @@ extension View {
     @MainActor func exploreGestures(_ model: AppViewModel, group: StorageGroup) -> some View {
         self.contentShape(Rectangle())
             .onTapGesture(count: 2) { model.selectedGroup = group.id; model.drill(group) }
-            .onTapGesture { model.selectedGroup = group.id }
+            // Select on the first click while the double-click gesture waits for a second.
+            .simultaneousGesture(TapGesture().onEnded { model.selectedGroup = group.id })
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { model.selectedGroup = group.id }
             .accessibilityAction(named: "Drill into") { model.drill(group) }

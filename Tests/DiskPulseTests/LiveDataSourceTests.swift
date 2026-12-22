@@ -169,6 +169,37 @@ final class LiveDataSourceTests: XCTestCase {
     }
 
     @MainActor
+    func testExploreSelectsOnFirstMouseUpAndDrillsOnDoubleClick() throws {
+        _ = NSApplication.shared
+        let model = AppViewModel(source: DemoDataSource())
+        let group = try XCTUnwrap(model.exploreGroups.dropFirst().first)
+        let window = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: 200, height: 80),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: Color.blue.exploreGestures(model, group: group))
+        window.orderFront(nil)
+        window.display()
+
+        func click(count: Int) throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: 100, y: 40),
+                    modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: count,
+                    clickCount: count, pressure: type == .leftMouseDown ? 1 : 0))
+                window.sendEvent(event)
+            }
+        }
+        try click(count: 1)
+        XCTAssertEqual(model.selectedGroup, group.id)
+        XCTAssertTrue(model.filters.isEmpty)
+        try click(count: 2)
+        XCTAssertEqual(model.filters, [ExploreFilter(dimension: group.dimension, value: group.key)])
+        XCTAssertEqual(model.dimension, .items)
+        XCTAssertNil(model.selectedGroup)
+    }
+
+    @MainActor
     func testExploreKeyEvents() async throws {
         _ = NSApplication.shared
         let model = AppViewModel(source: DemoDataSource())
