@@ -570,11 +570,11 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
 
         func ago(_ hours: Double) -> Date { now.addingTimeInterval(-hours * 3600) }
         let anchors: [(Double, Double)] = [(720, 610), (480, 645), (300, 632), (168, 656.6), (72, 694),
-            (24, 706), (12, 712), (7, 719), (6, 720), (5.75, 678), (3, 665), (2, 665.6),
-            (1, 672), (0.25, 677), (0, 680.0)]
+            (24, 706), (12, 712), (7, 719), (5.8, 720), (5.75, 678), (3, 665), (2, 665.6),
+            (1.95, 680), (1, 679), (0.52, 680), (0.51, 697), (0.5, 680.2), (0, 680.0)]
         var points: [TrendPoint] = []
         for (start, end) in zip(anchors, anchors.dropFirst()) {
-            let count = max(1, Int((start.0 - end.0) / (start.0 > 24 ? 3 : 0.25)))
+            let count = max(1, Int((start.0 - end.0) / (start.0 > 168 ? 1 : 0.25)))
             for index in 0..<count {
                 let fraction = Double(index) / Double(count)
                 let used = start.1 + (end.1 - start.1) * fraction + sin(fraction * .pi * 4) * min(1.5, Double(count) / 20)
@@ -586,7 +586,9 @@ private func gb(_ value: Double) -> Int64 { Int64((value * 1e9).rounded()) }
         trendPoints = points
         trendAnnotations = [
             .init(timestamp: ago(5.75), label: "Worktree & build cleanup", deltaBytes: gb(-42.0), isPositiveGrowth: false),
-            .init(timestamp: now, label: "Docker builds", deltaBytes: gb(14.4), isPositiveGrowth: true)
+            .init(timestamp: ago(1.95), label: "Docker builds", deltaBytes: gb(14.4), isPositiveGrowth: true),
+            .init(timestamp: ago(0.51), label: "File open in Xcode (+17.0 GB)", deltaBytes: gb(17), isPositiveGrowth: true),
+            .init(timestamp: ago(0.5), label: "Space reclaimed", deltaBytes: gb(-16.8), isPositiveGrowth: false)
         ]
         let growth = AlertRule(id: "growth", title: "Rapid storage burn", kind: .burnRateSpike, thresholdBytes: gb(5), window: .h1)
         let docker = AlertRule(id: "docker", title: "Docker.raw", kind: .pathBudget, thresholdBytes: gb(80), targetMatch: records[0].path)

@@ -2,6 +2,7 @@ import Foundation
 
 public struct TrendMetrics: Sendable {
     public let netChangeBytes: Int64
+    public let hasHistory: Bool
     public let fastestGrowerName: String?
     public let fastestGrowerDeltaBytes: Int64
     public let estimatedRunwayDays: Double?
@@ -164,15 +165,25 @@ public enum DeltaEngine {
         return build(entries, depth: 0, parent: "")
     }
 
-    public static func computeTrendMetrics(trendPoints: [TrendPoint], deltas7d: [DeltaEntry], strictFreeBytes: Int64) -> TrendMetrics {
-        let last = trendPoints.max { $0.timestamp < $1.timestamp }
-        let cutoff = last?.timestamp.addingTimeInterval(-TimeWindow.d7.durationSeconds) ?? .distantPast
-        let first = trendPoints.lazy.filter { $0.timestamp >= cutoff }.min { $0.timestamp < $1.timestamp }
-        let net = (last?.usedBytes ?? 0) - (first?.usedBytes ?? 0)
-        let elapsed = last?.timestamp.timeIntervalSince(first?.timestamp ?? .distantPast) ?? 0
+    public static func computeTrendMetrics(trendPoints: [TrendPoint], deltas7d: [DeltaEntry], strictFreeBytes: Int64,
+                                           annotations: [TrendAnnotation] = [], asOf: Date? = nil) -> TrendMetrics {
+        // After compaction an annotation may be the first or last APFS measurement
+        // in the chart. Use that same interval for the seven-day net and runway.
+        let lastPoll = trendPoints.max { $0.timestamp < $1.timestamp }
+        let lastMark = annotations.lazy.filter { $0.usedBytes != nil }.max { $0.timestamp < $1.timestamp }
+        let end = max(lastPoll?.timestamp ?? .distantPast, lastMark?.timestamp ?? .distantPast)
+        let cutoff = (asOf ?? end).addingTimeInterval(-TimeWindow.d7.durationSeconds)
+        var first = trendPoints.lazy.filter { $0.timestamp >= cutoff }.min { $0.timestamp < $1.timestamp }
+            .map { (time: $0.timestamp, bytes: $0.usedBytes) }
+        for mark in annotations where mark.timestamp >= cutoff && mark.timestamp < (first?.time ?? .distantFuture) {
+            if let bytes = mark.usedBytes { first = (mark.timestamp, bytes) }
+        }
+        let latest = lastPoll?.timestamp == end ? lastPoll?.usedBytes : lastMark?.usedBytes
+        let net = first.map { (latest ?? $0.bytes) - $0.bytes } ?? 0
+        let elapsed = first.map { end.timeIntervalSince($0.time) } ?? 0
         let fastest = deltas7d.filter { $0.deltaBytes > 0 && $0.item.purpose != .unattributed }.max { $0.deltaBytes < $1.deltaBytes }
         let days = net > 0 && elapsed >= 6 * 3600 ? Double(max(0, strictFreeBytes)) / Double(net) * elapsed / 86_400 : nil
-        return TrendMetrics(netChangeBytes: net, fastestGrowerName: fastest?.item.name,
+        return TrendMetrics(netChangeBytes: net, hasHistory: elapsed > 0, fastestGrowerName: fastest?.item.name,
                             fastestGrowerDeltaBytes: fastest?.deltaBytes ?? 0, estimatedRunwayDays: days)
     }
 

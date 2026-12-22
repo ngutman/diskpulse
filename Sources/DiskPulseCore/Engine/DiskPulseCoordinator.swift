@@ -114,6 +114,7 @@ public actor DiskPulseCoordinator {
     private var deltas: [TimeWindow: [DeltaEntry]] = [:]
     private var points: [TimeWindow: [TrendPoint]] = [:]
     private var annotations: [TimeWindow: [TrendAnnotation]] = [:]
+    private var recentFileChanges: [ObservedFileChange] = []
     private var subscribers: [UUID: AsyncStream<CoordinatorSnapshotState>.Continuation] = [:]
     public private(set) var currentState: CoordinatorSnapshotState?
     private var scanError: String?
@@ -203,6 +204,7 @@ public actor DiskPulseCoordinator {
         failedAttempts = 0
         scanError = nil
         baselineElapsed.removeAll()
+        recentFileChanges.removeAll()
         reconciledGap = nil
         hasFDA = false
         container = nil
@@ -743,6 +745,19 @@ public actor DiskPulseCoordinator {
         }
         // A rescan may have committed while a periodic probe awaited libproc.
         guard !Task.isCancelled, session == id, !fromProbe || revision == initialRevision else { return }
+        // Reuse existing open-file samples. An open handle is context, never proof of a write.
+        if !isRunningFullScan {
+            for (path, attribution) in observed {
+                guard let old = files[path], let node = next.nodes[path], !node.isDirectory,
+                      attribution.confidence == .observedOpen, let process = attribution.processName,
+                      let time = attribution.observedAt, let modified = node.modifiedAt,
+                      modified <= time else { continue }
+                let delta = node.allocatedBytes - old.allocatedBytes
+                if abs(delta) >= 1_000_000_000 {
+                    recentFileChanges.append(.init(modified: modified, observed: time, process: process, delta: delta))
+                }
+            }
+        }
         var updated: [String: ClassifiedItem] = [:]
         for (path, node) in next.nodes {
             if index.nodes[path] == node, let previous = files[path], observed[path] == nil {
@@ -862,16 +877,19 @@ public actor DiskPulseCoordinator {
     private func record(_ snapshot: APFSContainerSnapshot) {
         let date = snapshot.timestamp
         // Include multi-poll surges, but never count a previously annotated change twice.
-        let since = max(date.addingTimeInterval(-300), annotations[.m15]?.last?.timestamp ?? .distantPast)
-        let change = points[.m15]?.lazy.filter { $0.timestamp >= since && $0.timestamp <= date }
-            .map { snapshot.capacityInUseBytes - $0.usedBytes }
-            .max { $0.magnitude < $1.magnitude } ?? 0
+        let since = max(date.addingTimeInterval(-TrendAnnotation.window), annotations[.m15]?.last?.timestamp ?? .distantPast)
+        recentFileChanges.removeAll { $0.modified <= since }
+        let baseline = points[.m15]?.lazy.filter { $0.timestamp >= since && $0.timestamp <= date }
+            .max { abs(snapshot.capacityInUseBytes - $0.usedBytes) < abs(snapshot.capacityInUseBytes - $1.usedBytes) }
         var annotation: TrendAnnotation?
-        if abs(change) >= 2_000_000_000 {
+        if let baseline, abs(snapshot.capacityInUseBytes - baseline.usedBytes) >= TrendAnnotation.thresholdBytes {
+            let change = snapshot.capacityInUseBytes - baseline.usedBytes
+            let match = recentFileChanges.last { $0.matches(change, after: baseline.timestamp, through: date) }
             let mark = TrendAnnotation(timestamp: date, label: change > 0 ? "Storage growth" : "Space reclaimed",
-                                       deltaBytes: change, isPositiveGrowth: change > 0)
+                                       deltaBytes: change, isPositiveGrowth: change > 0, usedBytes: snapshot.capacityInUseBytes)
             stored { try $0.saveTrendAnnotation(mark) }
-            annotation = mark
+            // Open-file hints are session-only. Annotation history has no expiry on disk.
+            annotation = match.map { mark.withContext("File open in \($0.process) (\(ByteFormatting.signedDeltaString($0.delta)))") } ?? mark
         }
         container = snapshot
         let volShift = lastVolumePersistedUsedBytes.map { abs(snapshot.capacityInUseBytes - $0) } ?? Int64.max
@@ -1295,5 +1313,17 @@ private extension Array where Element == UInt64 {
             if self[mid] < inode { low = mid + 1 } else { high = mid }
         }
         return low < count && self[low] == inode ? low : nil
+    }
+}
+
+struct ObservedFileChange {
+    let modified: Date
+    let observed: Date
+    let process: String
+    let delta: Int64
+
+    func matches(_ change: Int64, after start: Date, through end: Date) -> Bool {
+        // A probe may discover a previous poll's write after the APFS reading was saved.
+        modified > start && observed <= end && (delta > 0) == (change > 0) && abs(change - delta) <= abs(change) / 5
     }
 }
