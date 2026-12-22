@@ -1,0 +1,192 @@
+import SwiftUI
+import DiskPulseCore
+
+struct ItemInspectorView: View {
+    let model: AppViewModel
+    var item: ClassifiedItem?
+    var delta: Int64 = 0
+    var group: StorageGroup?
+    @Environment(\.tahoe) private var t
+    @State private var showPreflight = false
+    @State private var feedback: String?
+    private let provider = DefaultItemActionProvider()
+
+    var body: some View {
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 15) {
+                    if let item { itemDetails(item) }
+                    else if let group { groupDetails(group) }
+                }
+                .frame(maxWidth: .infinity, minHeight: max(0, proxy.size.height - 36), alignment: .topLeading)
+                .padding(18)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let feedback {
+                Text(feedback).font(.system(size: 12, weight: .medium))
+                    .padding(10).panel(t.elevated, border: t.line).shadow(radius: 5).padding(.bottom, 55)
+                    .allowsHitTesting(false)
+            }
+        }
+        .task(id: feedback) {
+            guard feedback != nil else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { feedback = nil }
+        }
+        .id(item?.id ?? group?.id)
+    }
+
+    private func share(_ bytes: Int64) -> String {
+        ByteFormatting.percentString(part: bytes, total: model.source.snapshot.capacityInUseBytes) + " of used"
+    }
+
+    @ViewBuilder private func itemDetails(_ item: ClassifiedItem) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(item.name).font(.system(size: 17, weight: .semibold))
+            Text(item.path.replacingOccurrences(of: "/", with: "/\u{200B}"))
+                .font(.system(size: 11, design: .monospaced)).lineSpacing(3)
+                .foregroundStyle(t.sub).fixedSize(horizontal: false, vertical: true)
+        }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) { badges(item) }.fixedSize()
+            VStack(alignment: .leading, spacing: 6) { badges(item) }
+        }
+        let logical = item.isSparseSignificant ? "\n\(ByteFormatting.decimalString(item.logicalBytes)) logical cap" : ""
+        HStack(spacing: 8) {
+            MetricCard(title: "Allocated on SSD", value: ByteFormatting.decimalString(item.allocatedBytes),
+                       detail: share(item.allocatedBytes) + logical)
+            MetricCard(title: "Change (\(model.window.rawValue))", value: ByteFormatting.signedDeltaString(delta),
+                       detail: item.apfsCaveat, color: t.delta(delta))
+        }.fixedSize(horizontal: false, vertical: true)
+
+        VStack(alignment: .leading, spacing: 7) {
+            Label("Safety guidance", systemImage: "shield").font(.system(size: 12, weight: .semibold))
+            Text(item.safetyNote).font(.system(size: 12)).foregroundStyle(t.sub).lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+        }.padding(12).frame(maxWidth: .infinity, alignment: .leading).panel(t.base, border: t.line)
+        Spacer(minLength: 0)
+        actions(item)
+    }
+
+    @ViewBuilder private func badges(_ item: ClassifiedItem) -> some View {
+        Text(item.attribution.badgeText).badge(item.attribution.confidence == .observedOpen ? t.accent : t.sub)
+        Text(item.cleanup.rawValue).badge(t.sub)
+    }
+
+    @ViewBuilder private func groupDetails(_ group: StorageGroup) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(group.title).font(.system(size: 17, weight: .semibold))
+            Text("Grouped by \(group.dimension.rawValue) · \(group.itemCount) \(group.itemCount == 1 ? "item" : "items") in snapshot")
+                .foregroundStyle(t.sub).font(.system(size: 12))
+        }
+        HStack {
+            Text(share(group.allocatedBytes)).badge(t.sub)
+            DeltaBadge(bytes: group.deltaBytes, windowLabel: model.windowLabel)
+        }
+        let capacity = model.source.snapshot.capacityCeilingBytes
+        HStack(spacing: 8) {
+            MetricCard(title: "Group total", value: ByteFormatting.decimalString(group.allocatedBytes),
+                       detail: ByteFormatting.percentString(part: group.allocatedBytes, total: capacity) + " of capacity")
+            if let first = group.topItems.first {
+                MetricCard(title: "Largest member", value: ByteFormatting.decimalString(first.allocatedBytes), detail: first.name)
+            }
+        }.fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 11) {
+            Text("Largest items").captionStyle(t.muted)
+            ForEach(group.topItems) { item in
+                Button {
+                    model.drill(group)
+                    model.selectedGroup = ExploreFilter(dimension: .items, value: item.id).id
+                } label: {
+                    HStack {
+                        Circle().fill(t.category(item.purpose)).frame(width: 6, height: 6)
+                        Text(item.name).lineLimit(1)
+                        Spacer()
+                        Text(ByteFormatting.decimalString(item.allocatedBytes)).foregroundStyle(t.sub)
+                        Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(t.muted)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+        }.font(.system(size: 12)).padding(13).panel(t.base, border: t.line)
+        Spacer(minLength: 0)
+        HStack {
+            Button("Drill into \(group.title)  ›") { model.drill(group) }.buttonStyle(GlassButton(primary: true))
+            if group.dimension != .software {
+                Button("By software") { model.drill(group, by: .software) }.buttonStyle(GlassButton())
+            }
+        }
+    }
+
+    private func actions(_ item: ClassifiedItem) -> some View {
+        let actions = provider.actions(for: item, mode: model.source.monitoringMode)
+        let path = (item.path as NSString).expandingTildeInPath
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                ForEach(actions.filter { $0.isPrimary || $0.kind == .revealInFinder }) { action in
+                    actionButton(action)
+                }
+                if path.hasPrefix("/") {
+                    Button("Copy Path") { copy(path) }.buttonStyle(GlassButton())
+                }
+                if item.purpose == .unattributed {
+                    Button("View coverage") { model.showingCoverage = true }.buttonStyle(GlassButton(primary: true))
+                }
+            }
+            HStack(spacing: 7) {
+                ForEach(actions.filter { $0.kind == .copyDiagnosticCommand }) { action in actionButton(action) }
+                Button { showPreflight = true } label: {
+                    Label("Stage clear (off)", systemImage: "lock")
+                        .font(.system(size: 11.5)).foregroundStyle(t.muted).padding(.horizontal, 9).padding(.vertical, 7)
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(t.muted.opacity(0.65), style: StrokeStyle(lineWidth: 0.8, dash: [4, 3])))
+                }
+                .buttonStyle(.plain).popover(isPresented: $showPreflight) {
+                    let result = provider.preflight(for: item, mode: model.source.monitoringMode,
+                                                    localSnapshotCount: model.source.coverage.localSnapshotCount)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Cleanup is unavailable").font(.headline)
+                        ForEach(result.blockers, id: \.self) { blocker in
+                            Label(blocker.rawValue, systemImage: "lock").font(.callout)
+                        }
+                        Text(result.recommendedStrategy).foregroundStyle(.secondary)
+                    }.padding(16).frame(width: 310).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func actionButton(_ action: ItemAction) -> some View {
+        Button(action.title) {
+            guard let payload = action.payload else { return }
+            switch action.kind {
+            case .revealInFinder:
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: payload)])
+            case .copyDiagnosticCommand, .copyPath: copy(payload)
+            case .openOwningApp: openApp(payload)
+            case .openStorageSettings:
+                if let url = URL(string: payload) { NSWorkspace.shared.open(url) }
+            case .stageForCleanup, .openInTerminal: break
+            }
+        }.buttonStyle(GlassButton(primary: action.isPrimary)).disabled(!action.isEnabled).help(action.detail ?? action.title)
+    }
+
+    private func copy(_ value: String) {
+        NSPasteboard.general.clearContents()
+        feedback = NSPasteboard.general.setString(value, forType: .string) ? "Copied!" : "Unable to copy"
+    }
+
+    private func openApp(_ name: String) {
+        let bundles = ["Docker": "com.docker.docker", "Photos": "com.apple.Photos",
+                       "Parallels Desktop": "com.parallels.desktop.console", "Xcode": "com.apple.dt.Xcode",
+                       "Dropbox": "com.getdropbox.dropbox", "Steam": "com.valvesoftware.steam",
+                       "Activity Monitor": "com.apple.ActivityMonitor"]
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundles[name] ?? name) else {
+            feedback = "\(name) isn’t installed"
+            return
+        }
+        Task {
+            do { _ = try await NSWorkspace.shared.openApplication(at: url, configuration: .init()) }
+            catch { feedback = error.localizedDescription }
+        }
+    }
+}
