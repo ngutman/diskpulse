@@ -38,6 +38,12 @@ enum DashboardTab: String, CaseIterable {
     case changed = "What Changed", explore = "Explore", trends = "Trends", alerts = "Alerts"
 }
 
+enum MenuBarReadout: String, CaseIterable {
+    case compact = "Icon + Free"
+    case iconOnly = "Icon Only"
+    case stacked = "Stacked 2-Line"
+}
+
 @MainActor @Observable final class AppViewModel {
     let source: any DiskPulseDataSource
     var tab: DashboardTab = .changed
@@ -56,6 +62,12 @@ enum DashboardTab: String, CaseIterable {
     var hasSnapshot: Bool { source.snapshot.capacityCeilingBytes > 0 }
 
     var appearance: Appearance = .system
+    var menuBarReadout: MenuBarReadout = MenuBarReadout(rawValue: UserDefaults.standard.string(forKey: "diskpulse.menubar.readout") ?? "") ?? .compact {
+        didSet { UserDefaults.standard.set(menuBarReadout.rawValue, forKey: "diskpulse.menubar.readout") }
+    }
+    var menuBarIncludePurgeable: Bool = UserDefaults.standard.bool(forKey: "diskpulse.menubar.includePurgeable") {
+        didSet { UserDefaults.standard.set(menuBarIncludePurgeable, forKey: "diskpulse.menubar.includePurgeable") }
+    }
     var dimension: ExploreDimension = .purpose
     var mode: ExploreVisualMode = .list
     var filters: [ExploreFilter] = []
