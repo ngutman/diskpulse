@@ -5,59 +5,76 @@ struct AlertsView: View {
     let model: AppViewModel
     @Environment(\.tahoe) private var t
     @State private var adding = false
+    @State private var historyRule: AlertRule?
 
     var body: some View {
+        let rules = model.source.alertRules
+        let histories = AlertIncident.histories(model.source.alertEvents)
         ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Rules & watchlists").font(.system(size: 15, weight: .semibold))
-                    Spacer()
-                    Button { adding = true } label: { Label("Add Watchlist", systemImage: "plus") }
-                        .buttonStyle(GlassButton())
-                }
-                TimelineView(.everyMinute) { time in
-                    VStack(spacing: 8) {
-                        ForEach(model.source.alertRules) { rule in
-                            ruleCard(rule, now: time.date)
-                        }
+            TimelineView(.everyMinute) { time in
+                let active = Set(rules.filter { model.activeEvent(for: $0, now: time.date) != nil }.map(\.id))
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 10) {
+                        Text("Rules & watchlists").font(.system(size: 16, weight: .semibold))
+                        Text("\(active.count) active").font(.system(size: 12)).foregroundStyle(t.sub)
+                        Spacer()
+                        Button { adding = true } label: { Label("Add Watchlist", systemImage: "plus") }
+                            .buttonStyle(GlassButton())
+                    }.padding(.bottom, 6)
+                    ForEach(rules) { rule in
+                        ruleCard(rule, history: histories[rule.id] ?? [], active: active.contains(rule.id), now: time.date)
                     }
-                }
-                Text("Recent alerts").captionStyle(t.muted).padding(.top, 8)
-                if model.source.alertEvents.isEmpty { Text("No alerts recorded").foregroundStyle(t.sub) }
-                ForEach(model.source.alertEvents.sorted { $0.triggeredAt > $1.triggeredAt }) { event in
-                    HStack(spacing: 12) {
-                        Text(event.triggeredAt.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(t.muted)
-                        Text(event.title).fontWeight(.medium)
-                        Text(event.detail).foregroundStyle(t.sub)
-                    }.font(.system(size: 12))
-                }
-            }.padding(.horizontal, 19).padding(.vertical, 15)
+                }.padding(.horizontal, 19).padding(.vertical, 15)
+            }
         }
         .sheet(isPresented: $adding) { WatchlistForm(model: model) }
+        .sheet(item: $historyRule) { rule in AlertHistoryView(model: model, rule: rule) }
     }
 
-    private func ruleCard(_ rule: AlertRule, now: Date) -> some View {
-        let active = model.activeEvent(for: rule, now: now)
+    private func ruleCard(_ rule: AlertRule, history: [AlertIncident], active: Bool, now: Date) -> some View {
         let snoozed = (rule.snoozedUntil ?? .distantPast) > now
+        let recovered = rule.isEnabled && !snoozed && history.first?.latest.isActive == false
+        let tint = active ? t.growth : recovered ? t.good : t.muted
         return HStack(spacing: 14) {
-            Image(systemName: active != nil ? "bell.badge.fill" : snoozed ? "bell.slash" : "bell")
-                .foregroundStyle(active != nil ? t.growth : t.muted).frame(width: 21)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 7) {
-                    Text(rule.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                    if active != nil { Text("Active").foregroundStyle(t.growth).font(.system(size: 11, weight: .medium)) }
+            Image(systemName: snoozed ? "bell.slash" : icon(rule))
+                .font(.system(size: 17, weight: .medium)).foregroundStyle(tint)
+                .frame(width: 35, height: 35).panel(tint.opacity(0.12), radius: 10)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text(rule.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                    Group {
+                        if !rule.isEnabled {
+                            Text("Off")
+                        } else if snoozed, let until = rule.snoozedUntil {
+                            Text("Snoozed until \(until.formatted(date: .omitted, time: .shortened))")
+                        } else if active {
+                            Label("Active", systemImage: "circle.fill").imageScale(.small)
+                        } else if recovered {
+                            Label("Recovered", systemImage: "checkmark")
+                        }
+                    }.font(.system(size: 11.5, weight: .medium)).foregroundStyle(tint).fixedSize()
                 }
-                HStack(spacing: 6) {
-                    if snoozed, let until = rule.snoozedUntil {
-                        Text("Snoozed until \(until.formatted(date: .omitted, time: .shortened))")
-                    } else {
-                        Text(description(rule)).lineLimit(1).truncationMode(.middle)
-                    }
-                    Text("·  \(rule.cooldownMinutes)m cooldown").fixedSize()
-                }.font(.system(size: 11.5)).foregroundStyle(t.sub)
-            }
+                if let incident = history.first {
+                    AlertSummary(rule: rule, incident: incident)
+                        .font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Text(incident.latest.triggeredAt.formatted(.relative(presentation: .numeric)))
+                        Text("·")
+                        Button { historyRule = rule } label: {
+                            HStack(spacing: 4) {
+                                Text(history.count == 1 ? "View 1 alert" : "View \(history.count) alerts")
+                                Image(systemName: "chevron.right").font(.system(size: 9))
+                            }.foregroundStyle(t.accent)
+                        }.buttonStyle(.plain)
+                        Text("·  \(rule.cooldownMinutes)m cooldown")
+                    }.font(.system(size: 11.5)).foregroundStyle(t.sub)
+                } else {
+                    Text(description(rule)).lineLimit(1).truncationMode(.middle)
+                    Text("No alerts recorded · \(rule.cooldownMinutes)m cooldown").foregroundStyle(t.sub)
+                }
+            }.font(.system(size: 12)).help(description(rule))
             Spacer(minLength: 0)
-            if active != nil {
+            if active {
                 Button("Snooze 1h") { Task { await model.source.snoozeAlert(ruleId: rule.id, minutes: 60) } }
                     .buttonStyle(GlassButton())
             }
@@ -72,7 +89,7 @@ struct AlertsView: View {
                             Task { await model.source.updateAlertRule(updated) }
                         } label: {
                             Image(systemName: direction < 0 ? "minus" : "plus").frame(width: 23, height: 23).contentShape(Rectangle())
-                        }.buttonStyle(.plain).disabled(direction < 0 && rule.thresholdBytes <= 1_000_000_000)
+                        }.buttonStyle(.plain).disabled(direction < 0 ? rule.thresholdBytes <= 1_000_000_000 : rule.thresholdBytes > Int64.max - 1_000_000_000)
                             .help(direction < 0 ? "Decrease by 1 GB" : "Increase by 1 GB")
                     }
                 }.panel(t.track, radius: 6)
@@ -88,8 +105,17 @@ struct AlertsView: View {
                     }
             }.buttonStyle(.plain).accessibilityLabel(rule.title).accessibilityValue(rule.isEnabled ? "On" : "Off")
         }
-        .padding(.horizontal, 14).frame(height: 62)
-        .panel(active == nil ? t.surface : t.growth.opacity(0.09), border: active == nil ? t.line : t.growth.opacity(0.38))
+        .padding(.horizontal, 15).padding(.vertical, 12).frame(minHeight: 93)
+        .panel(active ? t.growth.opacity(0.075) : t.surface, border: active ? t.growth.opacity(0.3) : t.line)
+    }
+
+    private func icon(_ rule: AlertRule) -> String {
+        switch rule.kind {
+        case .lowFreeSpace: "chart.pie"
+        case .burnRateSpike: "arrow.up.right"
+        case .pathBudget: rule.targetMatch?.hasSuffix(".raw") == true ? "externaldrive" : "folder"
+        case .softwareBudget: "app"
+        }
     }
 
     private func description(_ rule: AlertRule) -> String {
