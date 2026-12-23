@@ -2,10 +2,11 @@
 
 All notable changes to DiskPulse are documented in this file.
 
-## [Unreleased]
+## [0.4.0] — 2026-12-23
 
 ### Added
-- **Changelog & Release Flow (`scripts/changelog.sh`, `docs/RELEASING.md`):** Added `draft`, `release`, `read`, and `check` commands to draft notes from Conventional Commits, finalize dated release sections, bump `Resources/Info.plist`, validate `CHANGELOG.md` in `scripts/check.sh` and `scripts/release.sh`, and generate `RELEASE_NOTES.md` with `--dry-run` support.
+- **Direct File Cleanup from What Changed & Explore:** Queue eligible user-owned regular files (such as VM disk images, archives, ISOs, and large files under `~`) directly from row `+` controls, context menus, Spacebar shortcut, or the inspector into a new **Added by you** cleanup category with a live staging tray, colliding parent-folder hints, mounted disk-image and open-handle preflight checks, and both **Move to Trash** (with Put Back) and **Delete permanently…** (#13).
+- **Changelog & Release Flow (`scripts/changelog.sh`, `docs/RELEASING.md`):** Added `draft`, `release`, `read`, and `check` commands to draft notes from Conventional Commits, finalize dated release sections, bump `Resources/Info.plist`, validate `CHANGELOG.md` in `scripts/check.sh` and `scripts/release.sh`, and generate `RELEASE_NOTES.md` with `--dry-run` support (#12).
 
 ### Changed
 - **BloodCore & AlertEngine:** Simplified the BloodCore C-ABI and `AlertEngine` batching, and renamed `BloodParityTests` to `BloodCoreTests` (#8).
