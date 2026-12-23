@@ -13,32 +13,6 @@ pub struct AlertTrendSample {
     pub used_bytes: i64
 }
 
-fn format_decimal_bytes(bytes: i64) -> str {
-    let neg = bytes < 0
-    let mag: i64 = if neg { -bytes } else { bytes }
-    let sign = if neg { "-" } else { "" }
-    if mag >= 1_000_000_000_000 {
-        let whole = mag / 1_000_000_000_000
-        let frac = ((mag % 1_000_000_000_000) * 10 + 500_000_000_000) / 1_000_000_000_000
-        return "${sign}${whole}.${frac} TB"
-    }
-    if mag >= 1_000_000_000 {
-        let whole = mag / 1_000_000_000
-        let frac = ((mag % 1_000_000_000) * 10 + 500_000_000) / 1_000_000_000
-        return "${sign}${whole}.${frac} GB"
-    }
-    if mag >= 1_000_000 {
-        let whole = mag / 1_000_000
-        let frac = ((mag % 1_000_000) * 10 + 500_000) / 1_000_000
-        return "${sign}${whole}.${frac} MB"
-    }
-    if mag >= 1_000 {
-        let whole = mag / 1_000
-        return "${sign}${whole} KB"
-    }
-    "${sign}${mag} B"
-}
-
 fn observed_for_rule(
     rule: diskpulse_blood.models.AlertRuleDto,
     container_ts: i64,
@@ -151,15 +125,11 @@ pub fn evaluate_alerts(
             if !tripped || in_cooldown { continue }
         }
 
-        let value = format_decimal_bytes(bytes)
-        let limit = format_decimal_bytes(threshold)
-        let win_txt = if rule.kind == "burnRateSpike" { " in ${rule.window_label}" } else { "" }
-        let verb = if active { "Recovered" } else { "Triggered" }
         emitted.push(diskpulse_blood.models.AlertEventDto {
             rule_id: rule.id.clone(),
             triggered_at_epoch: now_epoch,
             title: rule.title.clone(),
-            detail: "${verb} at ${value}${win_txt} (threshold ${limit}).",
+            detail: "",
             observed_bytes: bytes,
             is_active: !active,
             threshold_bytes: threshold,

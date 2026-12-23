@@ -59,6 +59,14 @@ pub struct ProbeFileResult {
     pub has_modified: bool
 }
 
+fn decode_utf8(raw: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
 fn export_json_bytes(json_str: str, mut out_len: u64) -> u64 needs { DarwinShim } {
     let bytes = std.bytes.of_str(json_str)
     out_len = bytes.len()
@@ -80,46 +88,25 @@ pub fn dp_blood_free_bytes(addr: u64) -> () {
 @export("dp_blood_scan_volume_json")
 pub fn dp_blood_scan_volume_json(opts_json: [u8], mut out_len: u64) -> u64 {
     provide { DarwinShim, diskpulse_blood.scanner.DarwinFs, std.tasks.PoolTasks } {
-        let s = try {
-            std.text.from_utf8_slice(opts_json)?
-        } catch {
-            std.Malformed { .. } => {
-                out_len = 0u64
-                return 0u64
-            }
-        }
+        let s = match decode_utf8(opts_json) { .Some(v) => v, .None => { out_len = 0u64; return 0u64 } }
         let opts = try {
             std.json.decode<diskpulse_blood.scanner.ScanOptionsDto>(s)?
         } catch {
-            std.json.Bad { .. } => {
-                out_len = 0u64
-                return 0u64
-            }
+            std.json.Bad { .. } => { out_len = 0u64; return 0u64 }
         }
         let summary = diskpulse_blood.scanner.scan_volume(opts)
-        let encoded = std.json.encode<diskpulse_blood.models.ScanSummaryDto>(summary)
-        export_json_bytes(encoded, mut out_len)
+        export_json_bytes(std.json.encode<diskpulse_blood.models.ScanSummaryDto>(summary), mut out_len)
     }
 }
 
 @export("dp_blood_probe_files_json")
 pub fn dp_blood_probe_files_json(req_json: [u8], mut out_len: u64) -> u64 {
     provide { DarwinShim, diskpulse_blood.scanner.DarwinFs } {
-        let s = try {
-            std.text.from_utf8_slice(req_json)?
-        } catch {
-            std.Malformed { .. } => {
-                out_len = 0u64
-                return 0u64
-            }
-        }
+        let s = match decode_utf8(req_json) { .Some(v) => v, .None => { out_len = 0u64; return 0u64 } }
         let req = try {
             std.json.decode<ProbeFilesRequest>(s)?
         } catch {
-            std.json.Bad { .. } => {
-                out_len = 0u64
-                return 0u64
-            }
+            std.json.Bad { .. } => { out_len = 0u64; return 0u64 }
         }
         let results = Vec.new<ProbeFileResult>()
         for entry in req.entries {
@@ -153,82 +140,49 @@ pub fn dp_blood_probe_files_json(req_json: [u8], mut out_len: u64) -> u64 {
                 }
             }
         }
-        let encoded = std.json.encode<Vec<ProbeFileResult>>(results)
-        export_json_bytes(encoded, mut out_len)
+        export_json_bytes(std.json.encode<Vec<ProbeFileResult>>(results), mut out_len)
     }
 }
 
 @export("dp_blood_classify_node_json")
 pub fn dp_blood_classify_node_json(req_json: [u8], mut out_len: u64) -> u64 {
     provide { DarwinShim } {
-        let s = try {
-            std.text.from_utf8_slice(req_json)?
-        } catch {
-            std.Malformed { .. } => {
-                out_len = 0u64
-                return 0u64
-            }
-        }
+        let s = match decode_utf8(req_json) { .Some(v) => v, .None => { out_len = 0u64; return 0u64 } }
         let req = try {
             std.json.decode<ClassifyNodeRequest>(s)?
         } catch {
-            std.json.Bad { .. } => {
-                out_len = 0u64
-                return 0u64
-            }
+            std.json.Bad { .. } => { out_len = 0u64; return 0u64 }
         }
         let res = diskpulse_blood.rules.classify_node(req.path, req.display_name, req.node_flags, req.dataless_count, req.home)
-        let encoded = std.json.encode<diskpulse_blood.models.ClassificationResultDto>(res)
-        export_json_bytes(encoded, mut out_len)
+        export_json_bytes(std.json.encode<diskpulse_blood.models.ClassificationResultDto>(res), mut out_len)
     }
 }
 
 @export("dp_blood_classify_batch_json")
 pub fn dp_blood_classify_batch_json(req_json: [u8], mut out_len: u64) -> u64 {
     provide { DarwinShim } {
-        let s = try {
-            std.text.from_utf8_slice(req_json)?
-        } catch {
-            std.Malformed { .. } => {
-                out_len = 0u64
-                return 0u64
-            }
-        }
+        let s = match decode_utf8(req_json) { .Some(v) => v, .None => { out_len = 0u64; return 0u64 } }
         let reqs = try {
             std.json.decode<Vec<ClassifyNodeRequest>>(s)?
         } catch {
-            std.json.Bad { .. } => {
-                out_len = 0u64
-                return 0u64
-            }
+            std.json.Bad { .. } => { out_len = 0u64; return 0u64 }
         }
         let out = Vec.with_capacity<diskpulse_blood.models.ClassificationResultDto>(reqs.len())
         for req in reqs {
             out.push(diskpulse_blood.rules.classify_node(req.path, req.display_name, req.node_flags, req.dataless_count, req.home))
         }
-        let encoded = std.json.encode<Vec<diskpulse_blood.models.ClassificationResultDto>>(out)
-        export_json_bytes(encoded, mut out_len)
+        export_json_bytes(std.json.encode<Vec<diskpulse_blood.models.ClassificationResultDto>>(out), mut out_len)
     }
 }
 
 @export("dp_blood_compute_deltas_json")
 pub fn dp_blood_compute_deltas_json(req_json: [u8], mut out_len: u64) -> u64 {
     provide { DarwinShim } {
-        let s = try {
-            std.text.from_utf8_slice(req_json)?
-        } catch {
-            std.Malformed { .. } => {
-                out_len = 0u64
-                return 0u64
-            }
-        }
+        let s = match decode_utf8(req_json) { .Some(v) => v, .None => { out_len = 0u64; return 0u64 } }
         let req = try {
             std.json.decode<ComputeDeltasRequest>(s)?
         } catch {
-            std.json.Bad { .. } => {
-                out_len = 0u64
-                return 0u64
-            }
+            std.json.Bad { .. } => { out_len = 0u64; return 0u64 }
         }
         let out = diskpulse_blood.delta.compute_deltas(
             req.current,
@@ -239,29 +193,18 @@ pub fn dp_blood_compute_deltas_json(req_json: [u8], mut out_len: u64) -> u64 {
             req.home,
             req.include_unchanged
         )
-        let encoded = std.json.encode<Vec<diskpulse_blood.models.DeltaOutputEntry>>(out)
-        export_json_bytes(encoded, mut out_len)
+        export_json_bytes(std.json.encode<Vec<diskpulse_blood.models.DeltaOutputEntry>>(out), mut out_len)
     }
 }
 
 @export("dp_blood_evaluate_alerts_json")
 pub fn dp_blood_evaluate_alerts_json(req_json: [u8], mut out_len: u64) -> u64 {
     provide { DarwinShim } {
-        let s = try {
-            std.text.from_utf8_slice(req_json)?
-        } catch {
-            std.Malformed { .. } => {
-                out_len = 0u64
-                return 0u64
-            }
-        }
+        let s = match decode_utf8(req_json) { .Some(v) => v, .None => { out_len = 0u64; return 0u64 } }
         let req = try {
             std.json.decode<EvaluateAlertsRequest>(s)?
         } catch {
-            std.json.Bad { .. } => {
-                out_len = 0u64
-                return 0u64
-            }
+            std.json.Bad { .. } => { out_len = 0u64; return 0u64 }
         }
         let out = diskpulse_blood.alerts.evaluate_alerts(
             req.rules,
@@ -274,8 +217,7 @@ pub fn dp_blood_evaluate_alerts_json(req_json: [u8], mut out_len: u64) -> u64 {
             req.now_epoch,
             req.home
         )
-        let encoded = std.json.encode<Vec<diskpulse_blood.models.AlertEventDto>>(out)
-        export_json_bytes(encoded, mut out_len)
+        export_json_bytes(std.json.encode<Vec<diskpulse_blood.models.AlertEventDto>>(out), mut out_len)
     }
 }
 

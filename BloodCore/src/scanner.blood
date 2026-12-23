@@ -128,6 +128,15 @@ fn is_cloud_path(path: str) -> bool {
     lower.contains("/cloudstorage") || lower.contains("/mobile documents")
 }
 
+fn add_totals(mut dst: Totals, src: Totals) {
+    dst.files = dst.files + src.files
+    dst.allocated = dst.allocated + src.allocated
+    dst.logical = dst.logical + src.logical
+    dst.dataless_count = dst.dataless_count + src.dataless_count
+    dst.dataless_logical = dst.dataless_logical + src.dataless_logical
+    dst.flags = dst.flags | src.flags
+}
+
 fn is_cleanup_folder(path: str) -> bool {
     let lower = diskpulse_blood.rules.ascii_lower(path)
     lower.ends_with("/downloads")
@@ -583,21 +592,10 @@ fn walk_dir(
     let child_depth = if opaque { state.max_detail_depth + 1 } else { depth + 1 }
     let pass_fd = if keep_fd_for_children { fd } else { -1 }
     for cd in child_dirs {
-        let cd_lower = diskpulse_blood.rules.ascii_lower(cd.path)
-        let child_cloud = in_cloud || cd_lower.contains("/library/cloudstorage") || cd_lower.contains("/library/mobile documents")
+        let child_cloud = in_cloud || is_cloud_path(cd.path)
         let sub = walk_dir(mut state, cd.path, cd.name, pass_fd, child_depth, child_cloud, false)
-        total.files = total.files + sub.files
-        total.allocated = total.allocated + sub.allocated
-        total.logical = total.logical + sub.logical
-        total.dataless_count = total.dataless_count + sub.dataless_count
-        total.dataless_logical = total.dataless_logical + sub.dataless_logical
-        total.flags = total.flags | sub.flags
-        remainder.files = remainder.files + sub.files
-        remainder.allocated = remainder.allocated + sub.allocated
-        remainder.logical = remainder.logical + sub.logical
-        remainder.dataless_count = remainder.dataless_count + sub.dataless_count
-        remainder.dataless_logical = remainder.dataless_logical + sub.dataless_logical
-        remainder.flags = remainder.flags | sub.flags
+        add_totals(mut total, sub)
+        add_totals(mut remainder, sub)
     }
 
     if keep_fd_for_children {
@@ -972,8 +970,7 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
                         let sname = match sn_opt { .Some(s) => s, .None => { si = si + 1; continue } }
                         let spath = "${sub_prefix}${sname}"
                         if root_state.has_exclusions && is_excluded(spath, exclusions) { si = si + 1; continue }
-                        let sp_lower = diskpulse_blood.rules.ascii_lower(spath)
-                        let scloud = td_cloud || sp_lower.contains("/library/cloudstorage") || sp_lower.contains("/library/mobile documents")
+                        let scloud = td_cloud || is_cloud_path(spath)
                         work_items.push(WorkItem { path: spath, name: sname, depth: 2, in_cloud: scloud, parent_idx: pidx })
                     } else {
                         ep_rem.flags = ep_rem.flags | diskpulse_blood.models.flag_dataless_cloud()
@@ -1133,31 +1130,21 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
             root_state.permission_limited.push(move pl)
         }
         for tu in move out.tagged_unemitted {
-            let alloc = tu.totals.allocated
-            if unemitted_hl_deduct > 0 && alloc > 0 {
-                let sub = if alloc >= unemitted_hl_deduct { unemitted_hl_deduct } else { alloc }
-                alloc = alloc - sub
+            let adjusted = tu.totals
+            if unemitted_hl_deduct > 0 && adjusted.allocated > 0 {
+                let sub = if adjusted.allocated >= unemitted_hl_deduct { unemitted_hl_deduct } else { adjusted.allocated }
+                adjusted.allocated = adjusted.allocated - sub
                 unemitted_hl_deduct = unemitted_hl_deduct - sub
                 root_state.hard_link_saved_bytes = root_state.hard_link_saved_bytes + sub
             }
             if tu.parent_idx >= 0 && tu.parent_idx.to_u64() < expanded_parents.len() {
                 let pu = tu.parent_idx.to_u64()
-                expanded_parents[pu].remainder.files = expanded_parents[pu].remainder.files + tu.totals.files
-                expanded_parents[pu].remainder.allocated = expanded_parents[pu].remainder.allocated + alloc
-                expanded_parents[pu].remainder.logical = expanded_parents[pu].remainder.logical + tu.totals.logical
-                expanded_parents[pu].remainder.dataless_count = expanded_parents[pu].remainder.dataless_count + tu.totals.dataless_count
-                expanded_parents[pu].remainder.dataless_logical = expanded_parents[pu].remainder.dataless_logical + tu.totals.dataless_logical
-                expanded_parents[pu].remainder.flags = expanded_parents[pu].remainder.flags | tu.totals.flags
+                add_totals(mut expanded_parents[pu].remainder, adjusted)
                 if tu.emitted_child {
                     expanded_parents[pu].has_emitted = true
                 }
             } else {
-                root_remainder.files = root_remainder.files + tu.totals.files
-                root_remainder.allocated = root_remainder.allocated + alloc
-                root_remainder.logical = root_remainder.logical + tu.totals.logical
-                root_remainder.dataless_count = root_remainder.dataless_count + tu.totals.dataless_count
-                root_remainder.dataless_logical = root_remainder.dataless_logical + tu.totals.dataless_logical
-                root_remainder.flags = root_remainder.flags | tu.totals.flags
+                add_totals(mut root_remainder, adjusted)
             }
         }
     }
@@ -1183,12 +1170,7 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
                     dataless_logical_bytes: ep.remainder.dataless_logical,
                 })
             } else {
-                root_remainder.files = root_remainder.files + ep.remainder.files
-                root_remainder.allocated = root_remainder.allocated + ep.remainder.allocated
-                root_remainder.logical = root_remainder.logical + ep.remainder.logical
-                root_remainder.dataless_count = root_remainder.dataless_count + ep.remainder.dataless_count
-                root_remainder.dataless_logical = root_remainder.dataless_logical + ep.remainder.dataless_logical
-                root_remainder.flags = root_remainder.flags | ep.remainder.flags
+                add_totals(mut root_remainder, ep.remainder)
             }
         }
     }
