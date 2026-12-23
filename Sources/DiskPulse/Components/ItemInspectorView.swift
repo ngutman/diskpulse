@@ -5,6 +5,9 @@ struct ItemInspectorView: View {
     let model: AppViewModel
     var item: ClassifiedItem?
     var delta: Int64 = 0
+    var previousBytes: Int64? = nil
+    var isEstimated = false
+    var isAbsentFromLatestScan = false
     var group: StorageGroup?
     @Environment(\.tahoe) private var t
     @State private var feedback: String?
@@ -52,11 +55,23 @@ struct ItemInspectorView: View {
             VStack(alignment: .leading, spacing: 6) { badges(item) }
         }
         let logical = item.isSparseSignificant ? "\n\(ByteFormatting.decimalString(item.logicalBytes)) logical cap" : ""
+        let allocatedTitle = isAbsentFromLatestScan ? "—" : ByteFormatting.decimalString(item.allocatedBytes)
+        let allocatedDetail: String = if isAbsentFromLatestScan {
+            previousBytes.map { "Last recorded: \(ByteFormatting.decimalString($0))" } ?? "Not in latest scan"
+        } else {
+            share(item.allocatedBytes) + logical
+        }
+        let deltaValue = (isEstimated && delta > 0 ? "≥ " : "") + ByteFormatting.signedDeltaString(delta)
+        let deltaDetail: String = if isEstimated, let prev = previousBytes {
+            "Lower-bound growth (was below the baseline top-500 cutoff of \(ByteFormatting.decimalString(prev)))."
+        } else {
+            item.apfsCaveat
+        }
+        let deltaColor = isAbsentFromLatestScan ? t.sub : t.delta(delta)
         HStack(spacing: 8) {
-            MetricCard(title: "Allocated on SSD", value: ByteFormatting.decimalString(item.allocatedBytes),
-                       detail: share(item.allocatedBytes) + logical)
-            MetricCard(title: "Change (\(model.window.rawValue))", value: ByteFormatting.signedDeltaString(delta),
-                       detail: item.apfsCaveat, color: t.delta(delta))
+            MetricCard(title: "Allocated on SSD", value: allocatedTitle, detail: allocatedDetail)
+            MetricCard(title: "Change (\(model.window.rawValue))", value: deltaValue,
+                       detail: deltaDetail, color: deltaColor)
         }.fixedSize(horizontal: false, vertical: true)
 
         VStack(alignment: .leading, spacing: 7) {

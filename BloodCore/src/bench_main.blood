@@ -105,7 +105,7 @@ pub fn main() {
             let total_rows: i64 = 0
             let iter: i64 = 0
             while iter < 50 {
-                let out = diskpulse_blood.delta.compute_deltas(cur.clone(), base.clone(), false, 0, lim.clone(), "/Users/demo", false)
+                let out = diskpulse_blood.delta.compute_deltas(cur.clone(), base.clone(), false, 0, false, 0, lim.clone(), "/Users/demo", false)
                 total_rows = total_rows + out.len().to_i64()
                 iter = iter + 1
             }

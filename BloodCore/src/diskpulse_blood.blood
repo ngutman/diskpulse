@@ -20,6 +20,8 @@ pub struct ComputeDeltasRequest {
     pub baseline: Vec<diskpulse_blood.models.DeltaBaselineEntry>
     pub has_omitted: bool
     pub omitted_bytes: i64
+    pub has_baseline_cutoff: bool
+    pub baseline_cutoff: i64
     pub permission_limited_paths: Vec<str>
     pub home: str
     pub include_unchanged: bool
@@ -189,6 +191,8 @@ pub fn dp_blood_compute_deltas_json(req_json: [u8], mut out_len: u64) -> u64 {
             req.baseline,
             req.has_omitted,
             req.omitted_bytes,
+            req.has_baseline_cutoff,
+            req.baseline_cutoff,
             req.permission_limited_paths,
             req.home,
             req.include_unchanged

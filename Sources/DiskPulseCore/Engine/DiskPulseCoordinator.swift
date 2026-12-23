@@ -72,6 +72,8 @@ public actor DiskPulseCoordinator {
     private var timer: Task<Void, Never>?
     private var incrementalWakeTask: Task<Void, Never>?
     private var worker: Task<Void, Never>?
+    private var pendingProbeRefresh = false
+    private var probeInFlight = false
     private var isRunningFullScan = false
     private var pendingFullScan = false
     private var pendingRoots = Set<String>()
@@ -661,8 +663,19 @@ public actor DiskPulseCoordinator {
                         } else {
                             next.replace(target, root: root, with: summary)
                         }
-                    } catch let error as POSIXError where !full && [.ENOENT, .ENOTDIR, .ELOOP, .EXDEV].contains(error.code) {
+                    } catch let error as POSIXError where !full && [.ENOENT, .ELOOP, .EXDEV].contains(error.code) {
                         next.replace(target, root: root, with: nil)
+                    } catch let error as POSIXError where !full && error.code == .ENOTDIR {
+                        // Never delete an existing regular file when a directory open returns ENOTDIR.
+                        // If an indexed directory was replaced by a regular file, rescan its containing directory.
+                        if next.nodes[target]?.isDirectory == true {
+                            let parent = (target as NSString).deletingLastPathComponent
+                            if !parent.isEmpty && parent != target, let watched = watchedPath(parent) {
+                                pendingRoots.insert(watched)
+                            }
+                        } else if next.tracked.contains(target) {
+                            pendingProbeRefresh = true
+                        }
                     } catch let error as POSIXError where !full && [.EACCES, .EPERM].contains(error.code) {
                         // A TCC- or SIP-protected subdirectory receiving an FSEvent is expected
                         // without Full Disk Access; record it under Coverage instead of failing the scan.
@@ -726,7 +739,13 @@ public actor DiskPulseCoordinator {
                 publish()
             }
         }
-        if !Task.isCancelled { worker = nil }
+        if !Task.isCancelled {
+            worker = nil
+            if pendingProbeRefresh, let id = session {
+                pendingProbeRefresh = false
+                await runTrackedFileProbe(session: id)
+            }
+        }
     }
 
     private func updateProgress(_ token: UUID, _ count: Int, _ bytes: Int64) {
@@ -755,7 +774,11 @@ public actor DiskPulseCoordinator {
             diagnostics.recordProcessAttribution(pathCount: spikes.count, matchedCount: observed.count, durationMs: ms)
         }
         // A rescan may have committed while a periodic probe awaited libproc.
-        guard !Task.isCancelled, session == id, !fromProbe || revision == initialRevision else { return }
+        guard !Task.isCancelled, session == id else { return }
+        if fromProbe && revision != initialRevision {
+            pendingProbeRefresh = true
+            return
+        }
         // Reuse existing open-file samples. An open handle is context, never proof of a write.
         if !isRunningFullScan {
             for (path, attribution) in observed {
@@ -806,42 +829,8 @@ public actor DiskPulseCoordinator {
             lastCompaction = now
         }
         if tick.isMultiple(of: 2), !index.tracked.isEmpty {
-            let initialRevision = revision
-            let trackedList = Array(index.tracked)
-            var expectedDevices: [String: Int32] = [:]
-            for path in trackedList {
-                if let root = roots.first(where: { $0 == "/" || path.under($0) }),
-                   let dev = index.devices[root] {
-                    expectedDevices[path] = dev
-                }
-            }
-            let probeStart = ContinuousClock.now
-            let probes = await scanner.probeFiles(paths: trackedList, expectedDevices: expectedDevices)
+            await runTrackedFileProbe(session: id)
             guard session == id, !Task.isCancelled else { return }
-            if revision == initialRevision {
-                var next = index
-                var changedCount = 0
-                for path in next.tracked {
-                    guard let node = next.nodes[path] else { continue }
-                    guard let probe = probes[path] else {
-                        pendingRoots.insert(path)
-                        continue
-                    }
-                    if node.allocatedBytes != probe.allocatedBytes || node.logicalBytes != probe.logicalBytes {
-                        changedCount += 1
-                        if worker != nil { pendingRoots.insert(path) }
-                        next.nodes[path] = node.resized(probe.allocatedBytes, probe.logicalBytes, modified: probe.modifiedAt)
-                    }
-                }
-                let elapsed = ContinuousClock.now - probeStart
-                let ms = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
-                diagnostics.recordFileProbe(count: trackedList.count, changedCount: changedCount, durationMs: ms)
-                if next.nodes != index.nodes {
-                    await apply(next, sample: true, fromProbe: true)
-                    guard session == id, !Task.isCancelled else { return }
-                }
-                if !pendingRoots.isEmpty { startWorker() }
-            }
         }
         rebuild(persist: lastReconciled != nil && worker == nil)
         guard worker == nil, let reconciledGap, let gap else { return }
@@ -856,6 +845,59 @@ public actor DiskPulseCoordinator {
                 enqueueFullScan()
             }
         }
+    }
+
+    private func runTrackedFileProbe(session id: UUID) async {
+        guard !index.tracked.isEmpty else { return }
+        if probeInFlight {
+            pendingProbeRefresh = true
+            return
+        }
+        probeInFlight = true
+        defer { probeInFlight = false }
+        let initialRevision = revision
+        let trackedList = Array(index.tracked)
+        var expectedDevices: [String: Int32] = [:]
+        for path in trackedList {
+            if let root = roots.first(where: { $0 == "/" || path.under($0) }),
+               let dev = index.devices[root] {
+                expectedDevices[path] = dev
+            }
+        }
+        let probeStart = ContinuousClock.now
+        let probes = await scanner.probeFiles(paths: trackedList, expectedDevices: expectedDevices)
+        guard session == id, !Task.isCancelled else { return }
+        if revision != initialRevision {
+            pendingProbeRefresh = true
+            return
+        }
+        var next = index
+        var changedCount = 0
+        for path in next.tracked {
+            guard let node = next.nodes[path] else { continue }
+            guard let probe = probes[path] else {
+                // Route missing probe to the file's containing directory (never the file path itself)
+                // so a directory scan reconciles confirmed deletion without triggering ENOTDIR removal.
+                let parent = (path as NSString).deletingLastPathComponent
+                if !parent.isEmpty && parent != path, let watched = watchedPath(parent) {
+                    pendingRoots.insert(watched)
+                }
+                continue
+            }
+            if node.allocatedBytes != probe.allocatedBytes || node.logicalBytes != probe.logicalBytes {
+                changedCount += 1
+                if worker != nil { pendingProbeRefresh = true }
+                next.nodes[path] = node.resized(probe.allocatedBytes, probe.logicalBytes, modified: probe.modifiedAt)
+            }
+        }
+        let elapsed = ContinuousClock.now - probeStart
+        let ms = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
+        diagnostics.recordFileProbe(count: trackedList.count, changedCount: changedCount, durationMs: ms)
+        if next.nodes != index.nodes {
+            await apply(next, sample: true, fromProbe: true)
+            guard session == id, !Task.isCancelled else { return }
+        }
+        if !pendingRoots.isEmpty { startWorker() }
     }
 
     private func collectVolume(full: Bool) async {
@@ -989,7 +1031,11 @@ public actor DiskPulseCoordinator {
         let deltaDue = forcePersist || deltas.isEmpty || inventoryVersion != lastDeltaVersion
             || now.timeIntervalSince(lastDeltaComputedAt) >= 30
         if deltaDue {
+            let previousDeltas = deltas
             computeDeltas(now)
+            if !inventoryChanged && deltas != previousDeltas {
+                inventoryVersion += 1
+            }
             lastDeltaVersion = inventoryVersion
             lastDeltaComputedAt = now
         }
@@ -1157,13 +1203,29 @@ private struct ScanIndex {
         for node in summary.nodes where node.path == path || ((node.path as NSString).deletingLastPathComponent == path && !node.isDirectory) {
             nodes[node.path] = node
         }
+        for file in summary.trackedLargeMutableFiles where !file.flags.contains(.hardLinked)
+            && (file.path as NSString).deletingLastPathComponent == path {
+            if nodes[file.path] != nil { tracked.insert(file.path) }
+        }
     }
 
     // A small subtree may have been rolled into a parent. Replace its owning
     // bucket in that case, otherwise the original bytes would remain in the parent.
+    // Directory-only: regular files are routed to their containing directory, and
+    // descendants inside an indexed opaque package route to the package itself.
     mutating func targets(for paths: Set<String>, roots: [String]) -> [String] {
         rebuildKeyIndexIfNeeded()
-        let targets = paths.map { path in
+        let targets = paths.map { rawPath -> String in
+            let path: String
+            if let node = nodes[rawPath], !node.isDirectory {
+                let parent = (rawPath as NSString).deletingLastPathComponent
+                path = (!parent.isEmpty && parent != rawPath) ? parent : rawPath
+            } else {
+                path = rawPath
+            }
+            if let packageAncestor = opaquePackageAncestor(of: path) {
+                return packageAncestor
+            }
             if hasNonPromotedDescendant(under: path) { return path }
             guard let bucket = owner(of: path) else { return path }
             // Never escalate a tiny subfolder change to a giant parent remainder
@@ -1178,6 +1240,20 @@ private struct ScanIndex {
         return BurstCoalescer.coalesce(targets, watchedRoots: roots, preserveProtectedBoundaryDescendants: true)
     }
 
+    private func opaquePackageAncestor(of path: String) -> String? {
+        var ancestor = (path as NSString).deletingLastPathComponent
+        while !ancestor.isEmpty && ancestor != "/" {
+            if let node = nodes[ancestor], node.isDirectory,
+               DeltaEngine.isOpaquePackageName((ancestor as NSString).lastPathComponent) {
+                return ancestor
+            }
+            let next = (ancestor as NSString).deletingLastPathComponent
+            if next == ancestor { break }
+            ancestor = next
+        }
+        return nil
+    }
+
     private func owner(of path: String) -> String? {
         var parent = (path as NSString).deletingLastPathComponent
         while !parent.isEmpty {
@@ -1190,7 +1266,7 @@ private struct ScanIndex {
 
     mutating func replace(_ path: String, root: String, with summary: ScanSummary?) {
         keysDirty = true
-        if let device = summary?.ownership?.device, path == root { devices[root] = device }
+        if let device = summary?.ownership?.device ?? summary?.rootDevice, path == root { devices[root] = device }
         if summary?.ownership != nil || ownership[root] != nil {
             savings[root] = ownership[root, default: RootOwnership()].replace(path, root: root, nodes: &nodes, summary: summary)
         } else {

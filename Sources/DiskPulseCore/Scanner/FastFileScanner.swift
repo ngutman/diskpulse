@@ -62,7 +62,7 @@ public final class FastFileScanner: FileScanning, Sendable {
             }
             return path
         }
-        return ScanSummary(
+        var summary = ScanSummary(
             startedAt: startedAt,
             completedAt: completedAt,
             rootPath: options.rootPath,
@@ -82,6 +82,8 @@ public final class FastFileScanner: FileScanning, Sendable {
             datalessLogicalBytes: dto.dataless_logical_bytes,
             totalFilesVisited: Int(dto.total_files_visited)
         )
+        summary.rootDevice = st.st_dev
+        return summary
     }
 
     public func probeFiles(paths: [String]) async -> [String: (allocatedBytes: Int64, logicalBytes: Int64, modifiedAt: Date?)] {

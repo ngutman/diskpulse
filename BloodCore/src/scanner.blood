@@ -353,7 +353,7 @@ fn walk_dir(
     }
 
     let prefix = if path == "/" { "/" } else { "${path}/" }
-    let opaque = depth > 0 && is_opaque_package(name)
+    let opaque = is_opaque_package(name)
     let detail = !opaque && depth < state.max_detail_depth
     let cleanup_dir = is_cleanup_folder(path)
     let first_node_count = state.nodes.len()
@@ -462,7 +462,7 @@ fn walk_dir(
                     fflags = fflags | diskpulse_blood.models.flag_hard_linked()
                 }
 
-                let emit_separate = detail && (charged_alloc >= state.min_separate_node_bytes || depth == 0)
+                let emit_separate = detail && charged_alloc >= state.min_separate_node_bytes
                 let mutable = (e.flags & uf_sf_immutable()) == 0u32
                 let large_cutoff: i64 = if state.max_tracked_large_files > 0 && state.largest.len() >= state.max_tracked_large_files.to_u64() {
                     state.largest[state.largest.len() - 1u64].allocated_bytes
@@ -498,7 +498,7 @@ fn walk_dir(
                     total.flags = total.flags | fflags
 
                     let cleanup_emit = cleanup_dir && !is_hard_linked && charged_alloc > 0 && is_cleanup_file(path, entry_name)
-                    let emit_now = (detail && (charged_alloc >= state.min_separate_node_bytes || depth == 0)) || cleanup_emit
+                    let emit_now = (detail && charged_alloc >= state.min_separate_node_bytes) || cleanup_emit
                     let track_now = should_track && charged_alloc > large_cutoff
 
                     if emit_now || track_now {

@@ -361,6 +361,7 @@ struct ScanOwnership: Sendable {
 
 public struct ScanSummary: Codable, Sendable {
     var ownership: ScanOwnership?
+    var rootDevice: Int32?
 
     private enum CodingKeys: CodingKey {
         case startedAt, completedAt, rootPath, nodes, trackedLargeMutableFiles, permissionLimited
@@ -484,9 +485,10 @@ public struct DeltaEntry: Codable, Sendable, Identifiable, Hashable {
     public let deltaBytes: Int64
     public let previousBytes: Int64
     public let isAbsentFromLatestScan: Bool
+    public let isEstimated: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case item, window, deltaBytes, previousBytes, isAbsentFromLatestScan
+        case item, window, deltaBytes, previousBytes, isAbsentFromLatestScan, isEstimated
     }
 
     public init(
@@ -494,13 +496,15 @@ public struct DeltaEntry: Codable, Sendable, Identifiable, Hashable {
         window: TimeWindow,
         deltaBytes: Int64,
         previousBytes: Int64,
-        isAbsentFromLatestScan: Bool = false
+        isAbsentFromLatestScan: Bool = false,
+        isEstimated: Bool = false
     ) {
         self.item = item
         self.window = window
         self.deltaBytes = deltaBytes
         self.previousBytes = previousBytes
         self.isAbsentFromLatestScan = isAbsentFromLatestScan
+        self.isEstimated = isEstimated
     }
 
     public init(from decoder: Decoder) throws {
@@ -510,6 +514,7 @@ public struct DeltaEntry: Codable, Sendable, Identifiable, Hashable {
         deltaBytes = try c.decode(Int64.self, forKey: .deltaBytes)
         previousBytes = try c.decode(Int64.self, forKey: .previousBytes)
         isAbsentFromLatestScan = try c.decodeIfPresent(Bool.self, forKey: .isAbsentFromLatestScan) ?? false
+        isEstimated = try c.decodeIfPresent(Bool.self, forKey: .isEstimated) ?? false
     }
 }
 
