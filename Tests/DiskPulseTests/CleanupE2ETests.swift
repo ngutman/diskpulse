@@ -742,5 +742,227 @@ import os
         XCTAssertEqual(try Data(contentsOf: file), Data("fixture".utf8))
         XCTAssertEqual(try Data(contentsOf: other), Data("fixture".utf8))
     }
+
+    func testUserSelectedDiskImageEndToEndTrashRestoreAndPermanentDelete() async throws {
+        let home = try fixture()
+        let vmDir = ".tart/vms/diskpulse-bench-base"
+        let otherDir = ".tart/vms/other-vm"
+        for dir in [vmDir, otherDir] {
+            try manager.createDirectory(at: home.appendingPathComponent(dir), withIntermediateDirectories: true)
+        }
+        let target = try write(home, vmDir + "/disk.img", "vm-disk-contents")
+        let untouched = try write(home, otherDir + "/disk.img", "keep-me")
+        let store = CleanupExecutor(fixtureHome: home.path)
+
+        // Never auto-discovered before explicit user queuing.
+        let initial = await store.discover()
+        XCTAssertTrue(initial.files.isEmpty)
+
+        // Simulate full-scan whole-second mtime precision (BloodNodeDTO drops nanoseconds).
+        var st = stat()
+        XCTAssertEqual(lstat(target.path, &st), 0)
+        let wholeSecondModified = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
+        let item = RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+            path: "/System/Volumes/Data" + target.path,
+            displayName: "disk.img",
+            allocatedBytes: Int64(st.st_blocks) * 512,
+            logicalBytes: Int64(st.st_size),
+            isDirectory: false,
+            modifiedAt: wholeSecondModified
+        ))
+        let queuedRaw = await store.queue(item)
+        let queued = try XCTUnwrap(queuedRaw)
+        XCTAssertEqual(queued.category, .selected)
+        XCTAssertEqual(queued.path, "~/.tart/vms/diskpulse-bench-base/disk.img")
+
+        let session = CleanupSession(store: store, category: .selected, queued: [queued.id])
+        await session.load()
+        XCTAssertEqual(session.selected.map(\.id), [queued.id])
+        XCTAssertTrue(session.visibleCategories.contains(.selected))
+
+        // Move to Trash, then Put Back, then permanently delete.
+        await session.review()
+        XCTAssertEqual(session.ready.map(\.id), [queued.id])
+        await session.execute(.trash)
+        XCTAssertFalse(manager.fileExists(atPath: target.path))
+        XCTAssertEqual(session.pendingTrash.map(\.id), [queued.id])
+
+        await session.execute(.restore)
+        XCTAssertTrue(session.pendingTrash.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: target), Data("vm-disk-contents".utf8))
+
+        // Re-queue and permanently delete.
+        let store2 = CleanupExecutor(fixtureHome: home.path)
+        let queued2Raw = await store2.queue(item)
+        let queued2 = try XCTUnwrap(queued2Raw)
+        let session2 = CleanupSession(store: store2, category: .selected, queued: [queued2.id])
+        await session2.load()
+        await session2.review()
+        session2.confirmDeletion()
+        await session2.execute(.delete)
+        XCTAssertEqual(session2.succeeded.map(\.id), [queued2.id])
+        XCTAssertFalse(manager.fileExists(atPath: target.path))
+        XCTAssertEqual(try Data(contentsOf: untouched), Data("keep-me".utf8))
+    }
+
+    func testUserSelectedDiskImageBlockedWhenAttachedOrOpen() async throws {
+        let home = try fixture()
+        let vmDir = ".tart/vms/active-vm"
+        try manager.createDirectory(at: home.appendingPathComponent(vmDir), withIntermediateDirectories: true)
+        let target = try write(home, vmDir + "/disk.img", "running-vm-disk")
+        let store = CleanupExecutor(fixtureHome: home.path)
+        await store.setImageProbe { [target.path] }
+
+        var st = stat()
+        XCTAssertEqual(lstat(target.path, &st), 0)
+        let item = RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+            path: target.path,
+            displayName: "disk.img",
+            allocatedBytes: Int64(st.st_blocks) * 512,
+            logicalBytes: Int64(st.st_size),
+            isDirectory: false
+        ))
+        let queuedRaw = await store.queue(item)
+        let queued = try XCTUnwrap(queuedRaw)
+        _ = await store.discover()
+
+        // Blocked while attached as a disk image.
+        let attachedIssue = await store.check(queued.id)
+        XCTAssertEqual(attachedIssue, "Eject the mounted image first.")
+
+        // Blocked while open by a process (e.g. VM runtime).
+        await store.setImageProbe { [] }
+        let handle = try FileHandle(forReadingFrom: target)
+        let busyIssue = await store.check(queued.id)
+        XCTAssertNotNil(busyIssue)
+        try handle.close()
+
+        // Passes once idle and unmounted.
+        let readyIssue = await store.check(queued.id)
+        XCTAssertNil(readyIssue)
+    }
+
+    func testExtensionlessUserSelectedFileTrashCollision() async throws {
+        let home = try fixture()
+        try manager.createDirectory(at: home.appendingPathComponent("scratch"), withIntermediateDirectories: false)
+        let existing = try write(home, ".Trash/bigdump", "prior")
+        let target = try write(home, "scratch/bigdump", "new-dump")
+        let store = CleanupExecutor(fixtureHome: home.path)
+
+        var st = stat()
+        XCTAssertEqual(lstat(target.path, &st), 0)
+        let item = RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+            path: target.path,
+            displayName: "bigdump",
+            allocatedBytes: Int64(st.st_blocks) * 512,
+            logicalBytes: Int64(st.st_size),
+            isDirectory: false
+        ))
+        let queuedRaw = await store.queue(item)
+        let queued = try XCTUnwrap(queuedRaw)
+        let session = CleanupSession(store: store, category: .selected, queued: [queued.id])
+        await session.load()
+        await session.review()
+        await session.execute(.trash)
+        let trashPath = try XCTUnwrap(session.trashPaths[queued.id])
+        XCTAssertFalse(trashPath.hasSuffix("."), "Extensionless collision must not leave a trailing dot: \(trashPath)")
+        XCTAssertNotEqual(trashPath, "~/.Trash/bigdump")
+        session.confirmDeletion()
+        await session.execute(.deleteFromTrash)
+        XCTAssertEqual(session.succeeded.map(\.id), [queued.id])
+        XCTAssertEqual(try Data(contentsOf: existing), Data("prior".utf8))
+    }
+
+    func testReadOnlyParentFailsDuringCheckAndSymlinksAreRejectedForSelectedFiles() async throws {
+        let home = try fixture()
+        let roDir = home.appendingPathComponent("readonly-vm")
+        try manager.createDirectory(at: roDir, withIntermediateDirectories: true)
+        let roFile = try write(home, "readonly-vm/disk.img", "immutable-parent")
+
+        var st = stat()
+        XCTAssertEqual(lstat(roFile.path, &st), 0)
+        let roItem = RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+            path: roFile.path, displayName: "disk.img",
+            allocatedBytes: Int64(st.st_blocks) * 512, logicalBytes: Int64(st.st_size), isDirectory: false
+        ))
+        let store = CleanupExecutor(fixtureHome: home.path)
+        let queuedRaw = await store.queue(roItem)
+        let queued = try XCTUnwrap(queuedRaw)
+        _ = await store.discover()
+
+        try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: roDir.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: roDir.path) }
+        let checkIssue = await store.check(queued.id)
+        XCTAssertEqual(checkIssue, "Folder is read-only or not writable.")
+
+        // Intermediate symlink and leaf symlink must both be rejected by queue(_:).
+        let realDir = home.appendingPathComponent("real-dir")
+        try manager.createDirectory(at: realDir, withIntermediateDirectories: true)
+        let realTarget = try write(home, "real-dir/disk.img", "target")
+        let symDir = home.appendingPathComponent("sym-dir")
+        try manager.createSymbolicLink(at: symDir, withDestinationURL: realDir)
+        let viaSymDir = symDir.appendingPathComponent("disk.img")
+        let leafSym = realDir.appendingPathComponent("leaf-link.img")
+        try manager.createSymbolicLink(at: leafSym, withDestinationURL: realTarget)
+
+        var stReal = stat()
+        XCTAssertEqual(lstat(realTarget.path, &stReal), 0)
+        let symDirItem = RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+            path: viaSymDir.path, displayName: "disk.img",
+            allocatedBytes: Int64(stReal.st_blocks) * 512, logicalBytes: Int64(stReal.st_size), isDirectory: false
+        ))
+        let leafSymItem = RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+            path: leafSym.path, displayName: "leaf-link.img",
+            allocatedBytes: Int64(stReal.st_blocks) * 512, logicalBytes: Int64(stReal.st_size), isDirectory: false
+        ))
+        let symDirQueued = await store.queue(symDirItem)
+        let leafSymQueued = await store.queue(leafSymItem)
+        XCTAssertNil(symDirQueued)
+        XCTAssertNil(leafSymQueued)
+    }
+
+    func testUncheckingSelectedFileAndReopeningDoesNotResurrectIt() async throws {
+        let home = try fixture()
+        let vmDir = ".tart/vms/reopen-test"
+        try manager.createDirectory(at: home.appendingPathComponent(vmDir), withIntermediateDirectories: true)
+        let target = try write(home, vmDir + "/disk.img", "payload")
+        var st = stat()
+        XCTAssertEqual(lstat(target.path, &st), 0)
+        let item = RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+            path: "~/" + vmDir + "/disk.img", displayName: "disk.img",
+            allocatedBytes: Int64(st.st_blocks) * 512, logicalBytes: Int64(st.st_size), isDirectory: false
+        ))
+
+        let store = CleanupExecutor(fixtureHome: home.path)
+        let draft = CleanupDraft(store: store, exclusions: [])
+        let err = await draft.add(item)
+        XCTAssertNil(err)
+        XCTAssertEqual(draft.files.count, 1)
+
+        // Simulate unchecking inside CleanupSession, dismissing (retain empty), and immediately reopening.
+        draft.retain([])
+        let reopened = CleanupSession(store: store, category: .selected, queued: [],
+                                      beforeLoad: { await draft.drainUnqueues() })
+        await reopened.load()
+        XCTAssertTrue(reopened.groups[.selected, default: []].isEmpty)
+        XCTAssertFalse(reopened.visibleCategories.contains(.selected))
+        XCTAssertEqual(reopened.category, .installers)
+    }
+
+    func testCaseInsensitiveExclusionBlocksSelectedFile() async throws {
+        let home = try fixture()
+        let vmDir = ".tart/vms/case-test"
+        try manager.createDirectory(at: home.appendingPathComponent(vmDir), withIntermediateDirectories: true)
+        let target = try write(home, vmDir + "/disk.img", "payload")
+        var st = stat()
+        XCTAssertEqual(lstat(target.path, &st), 0)
+        let item = RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+            path: "~/" + vmDir + "/disk.img", displayName: "disk.img",
+            allocatedBytes: Int64(st.st_blocks) * 512, logicalBytes: Int64(st.st_size), isDirectory: false
+        ))
+        let store = CleanupExecutor(fixtureHome: home.path, exclusions: ["~/.TART"])
+        let queued = await store.queue(item)
+        XCTAssertNil(queued)
+    }
 }
 #endif

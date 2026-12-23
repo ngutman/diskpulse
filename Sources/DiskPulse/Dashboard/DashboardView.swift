@@ -52,10 +52,18 @@ struct DashboardView: View {
             Spacer(minLength: 4)
             Button { model.openCleanup() } label: {
                 let count = model.cleanupQueue.count
-                Label(count == 0 ? "Clean up" : "Clean up (\(count))", systemImage: "sparkles")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(t.accent).padding(.horizontal, 9).padding(.vertical, 6)
-                    .panel(t.selected, border: t.accent.opacity(0.22))
+                let label = count == 0
+                    ? "Clean up"
+                    : "Clean up (\(count)) · \(ByteFormatting.decimalString(model.cleanupQueueBytes))"
+                Label(label, systemImage: "sparkles")
+                    .font(.system(size: 12, weight: count > 0 ? .semibold : .medium))
+                    .lineLimit(1).fixedSize()
+                    .foregroundStyle(count > 0 ? Color.white : t.accent)
+                    .padding(.horizontal, 9).padding(.vertical, 6)
+                    .panel(
+                        count > 0 ? Color(red: 0.2, green: 0.435, blue: 0.827) : t.selected,
+                        border: count > 0 ? Color.clear : t.accent.opacity(0.22)
+                    )
             }.disabled(!model.addingToCleanup.isEmpty).help("Choose local files to remove…")
             Choices(options: TimeWindow.toolbarWindows, selection: $model.window, pills: true) { $0.rawValue }
             t.line.frame(width: 1, height: 16)

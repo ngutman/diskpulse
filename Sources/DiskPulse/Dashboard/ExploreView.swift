@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import DiskPulseCore
 
@@ -7,6 +8,7 @@ struct ExploreView: View {
 
     @FocusState private var resultsFocused: Bool
     @State private var expanded: Set<String> = ["/", "~", "~/Library"]
+    @State private var queueFeedback: String?
 
     var body: some View {
         let tree = model.mode == .tree
@@ -31,20 +33,76 @@ struct ExploreView: View {
                         } else {
                             switch model.mode {
                             case .list:
+                                let itemNameCounts = Dictionary(
+                                    grouping: groups.compactMap(\.item),
+                                    by: \.name
+                                ).mapValues(\.count)
+                                let collidingPaths = groups.compactMap(\.item)
+                                    .filter { (itemNameCounts[$0.name] ?? 0) > 1 }
+                                    .map(\.path)
+                                let parentHints = StorageRow.parentHints(for: collidingPaths)
                                 ScrollView {
                                     LazyVStack(spacing: 2) {
                                         ForEach(groups) { group in
-                                            StorageRow(title: group.title, subtitle: group.item.map { item in
-                                                if let pick = CleanupCategory.candidate(item), model.cleanupQueue[pick.path] != nil {
-                                                    return "✓ Queued · " + item.software
+                                            let pick = group.item.flatMap { CleanupCategory.candidate($0) }
+                                            let isQueued = pick.map { model.cleanupQueue[$0.path] != nil } ?? false
+                                            let control: RowCleanupControl? = group.item.map { item in
+                                                RowCleanupControl(
+                                                    eligible: pick != nil,
+                                                    queued: isQueued,
+                                                    busy: pick.map { model.addingToCleanup.contains($0.path) } ?? false,
+                                                    lockReason: pick == nil ? CleanupCategory.protectionReason(item) : nil,
+                                                    toggle: {
+                                                        Task {
+                                                            if let error = await model.toggleCleanup(item) {
+                                                                queueFeedback = error
+                                                            }
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                            StorageRow(
+                                                title: group.title,
+                                                parentHint: group.item.flatMap { parentHints[$0.path] },
+                                                subtitle: group.item.map { item in
+                                                    isQueued ? "✓ Queued · " + item.software : item.software
+                                                } ?? "\(group.itemCount) \(group.itemCount == 1 ? "item" : "items")",
+                                                category: group.dominantPurpose,
+                                                bytes: group.allocatedBytes,
+                                                delta: group.deltaBytes,
+                                                selected: group.id == current?.id,
+                                                queued: isQueued,
+                                                total: total,
+                                                largest: groups.first?.allocatedBytes,
+                                                drillable: group.item == nil,
+                                                cleanup: control
+                                            )
+                                            .exploreGestures(model, group: group)
+                                            .contextMenu {
+                                                if let item = group.item {
+                                                    if pick != nil {
+                                                        Button(isQueued ? "Remove from cleanup" : "Add to cleanup") {
+                                                            Task {
+                                                                if let error = await model.toggleCleanup(item) {
+                                                                    queueFeedback = error
+                                                                }
+                                                            }
+                                                        }
+                                                        Divider()
+                                                    }
+                                                    let expandedPath = (item.path as NSString).expandingTildeInPath
+                                                    if expandedPath.hasPrefix("/") {
+                                                        Button("Reveal in Finder") {
+                                                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: expandedPath)])
+                                                        }
+                                                        Button("Copy Path") {
+                                                            NSPasteboard.general.clearContents()
+                                                            _ = NSPasteboard.general.setString(expandedPath, forType: .string)
+                                                            queueFeedback = "Copied path"
+                                                        }
+                                                    }
                                                 }
-                                                return item.software
-                                            } ??
-                                                "\(group.itemCount) \(group.itemCount == 1 ? "item" : "items")",
-                                                category: group.dominantPurpose, bytes: group.allocatedBytes,
-                                                delta: group.deltaBytes, selected: group.id == current?.id,
-                                                total: total, largest: groups.first?.allocatedBytes, drillable: group.item == nil)
-                                                .exploreGestures(model, group: group)
+                                            }
                                         }
                                     }
                                 }
@@ -53,6 +111,22 @@ struct ExploreView: View {
                                 HierarchyTreeView(rows: rows, selected: selected, expanded: expanded, activate: activate)
                             }
                         }
+                        if !model.cleanupQueue.isEmpty {
+                            CleanupStagingTray(model: model)
+                        }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if let queueFeedback {
+                            Text(queueFeedback).font(.system(size: 12, weight: .medium))
+                                .padding(10).panel(t.elevated, border: t.line).shadow(radius: 5)
+                                .padding(.bottom, model.cleanupQueue.isEmpty ? 12 : 66)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .task(id: queueFeedback) {
+                        guard queueFeedback != nil else { return }
+                        try? await Task.sleep(for: .seconds(2.5))
+                        if !Task.isCancelled { queueFeedback = nil }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .focusable().focusEffectDisabled().focused($resultsFocused)
@@ -96,6 +170,16 @@ struct ExploreView: View {
             } else if let group = groups.first(where: { $0.id == selected }), group.dimension != .items {
                 model.drill(group)
             } else { return .ignored }
+        case .space:
+            guard press.phase == .down,
+                  let group = groups.first(where: { $0.id == selected }),
+                  let item = group.item,
+                  CleanupCategory.candidate(item) != nil else { return .ignored }
+            Task {
+                if let error = await model.toggleCleanup(item) {
+                    queueFeedback = error
+                }
+            }
         case .upArrow, .downArrow:
             let step = press.key == .upArrow ? -1 : 1
             func move<T: Identifiable>(_ entries: [T]) where T.ID == String {
@@ -151,8 +235,11 @@ extension View {
             .onTapGesture(count: 2) { model.selectedGroup = group.id; model.drill(group) }
             // Select on the first click while the double-click gesture waits for a second.
             .simultaneousGesture(TapGesture().onEnded { model.selectedGroup = group.id })
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction { model.selectedGroup = group.id }
-            .accessibilityAction(named: "Drill into") { model.drill(group) }
+            .accessibilityElement(children: .contain)
+            .accessibilityAction(named: "Select") { model.selectedGroup = group.id }
+            .accessibilityAction(named: group.item == nil ? "Drill into" : "Inspect") {
+                model.selectedGroup = group.id
+                if group.item == nil { model.drill(group) }
+            }
     }
 }

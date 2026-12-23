@@ -2,36 +2,108 @@ import Foundation
 import os
 
 package enum CleanupCategory: String, CaseIterable, Sendable {
+    case selected = "Added by you"
     case installers = "Downloaded installers"
     case packages = "Package downloads"
     case logs = "Xcode build logs"
 
+    package static var discoverableCases: [Self] { [.installers, .packages, .logs] }
+    package var isDiscoverable: Bool { self != .selected }
+
     package var root: String {
         switch self {
+        case .selected: ""
         case .installers: "Downloads"
         case .packages: "Library/Caches/Homebrew/downloads"
         case .logs: "Library/Developer/Xcode/DerivedData"
         }
     }
 
-    package static func location(_ path: String, home: String = NSHomeDirectory()) -> (category: Self, path: String)? {
+    private static let protectedTopLevelHomeDirs: Set<String> = [
+        ".trash", ".ssh", ".gnupg", ".aws", ".kube", "dropbox"
+    ]
+
+    private static let allowedLibrarySubdirs: Set<String> = [
+        "caches", "logs"
+    ]
+
+    private static let opaqueBundleSuffixes: [String] = [
+        ".app", ".sparsebundle", ".vmwarevm", ".pvm", ".photoslibrary",
+        ".xcarchive", ".xcodeproj", ".xcworkspace", ".framework", ".bundle",
+        ".kext", ".plugin", ".pkg"
+    ]
+
+    package static func isProtectedUserPath(_ normalizedPath: String) -> Bool {
+        guard normalizedPath.hasPrefix("~/") else { return true }
+        let parts = normalizedPath.dropFirst(2)
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .map(String.init)
+        guard let first = parts.first?.lowercased() else { return true }
+        if protectedTopLevelHomeDirs.contains(first) { return true }
+        if first == "library" {
+            guard parts.count >= 3, allowedLibrarySubdirs.contains(parts[1].lowercased()) else {
+                return true
+            }
+        }
+        for folder in parts.dropLast() {
+            let lower = folder.lowercased()
+            if lower == ".git" { return true }
+            if opaqueBundleSuffixes.contains(where: { lower.hasSuffix($0) }) { return true }
+        }
+        return false
+    }
+
+    package static func discoverableLocation(_ path: String, home: String = NSHomeDirectory()) -> (category: Self, path: String)? {
         let path = RuleEngine.normalizedPath(path, home: home)
-        guard let category = allCases.first(where: {
+        guard let category = discoverableCases.first(where: {
             path == "~/" + $0.root || path.hasPrefix("~/" + $0.root + "/")
         }) else { return nil }
         return (category, path)
     }
 
-    /// Match only the exact directory layouts enumerated by discovery.
+    package static func location(_ path: String, home: String = NSHomeDirectory()) -> (category: Self, path: String)? {
+        let normalized = RuleEngine.normalizedPath(path, home: home)
+        if let discoverable = discoverableLocation(normalized, home: home),
+           discoverable.path == "~/" + discoverable.category.root || accepts(discoverable) {
+            return discoverable
+        }
+        if accepts((.selected, normalized)) {
+            return (.selected, normalized)
+        }
+        return discoverableLocation(normalized, home: home)
+    }
+
+    /// Match auto-discovered cleanup locations first, then eligible user-owned regular files under `~`.
     package static func candidate(_ item: ClassifiedItem, home: String = NSHomeDirectory()) -> (category: Self, path: String)? {
         guard item.isDirectory == false, !item.isRemainder, !item.path.hasSuffix("/"), item.allocatedBytes > 0,
-              item.flags.intersection([.hardLinked, .datalessCloud, .permissionLimited, .gitWorktree]).isEmpty,
-              let location = location(item.path, home: home) else { return nil }
-        return accepts(location) ? location : nil
+              item.flags.intersection([.hardLinked, .datalessCloud, .permissionLimited, .gitWorktree]).isEmpty else {
+            return nil
+        }
+        let normalized = RuleEngine.normalizedPath(item.path, home: home)
+        if let discoverable = discoverableLocation(normalized, home: home), accepts(discoverable) {
+            return discoverable
+        }
+        guard item.cleanup != .systemManaged, item.cleanup != .manageInApp, item.cleanup != .unclassified else {
+            return nil
+        }
+        let selected: (category: Self, path: String) = (.selected, normalized)
+        return accepts(selected) ? selected : nil
     }
 
     package static func accepts(_ location: (category: Self, path: String)) -> Bool {
+        if location.category == .selected {
+            guard location.path.hasPrefix("~/"), !isProtectedUserPath(location.path) else { return false }
+            let parts = location.path.dropFirst(2)
+                .split(separator: "/", omittingEmptySubsequences: false)
+                .map(String.init)
+            guard let name = parts.last, safeName(name) else { return false }
+            for folder in parts.dropLast() {
+                guard safeDirectorySegment(folder) else { return false }
+            }
+            return true
+        }
         let prefix = "~/" + location.category.root + "/"
+        guard location.path.hasPrefix(prefix) else { return false }
         let parts = location.path.dropFirst(prefix.count)
             .split(separator: "/", omittingEmptySubsequences: false)
         guard let name = parts.last, location.category.allows(String(name)) else { return false }
@@ -42,18 +114,39 @@ package enum CleanupCategory: String, CaseIterable, Sendable {
         return true
     }
 
-    package static func protectionReason(_ item: ClassifiedItem) -> String? {
+    package static func protectionReason(_ item: ClassifiedItem, home: String = NSHomeDirectory()) -> String? {
+        guard candidate(item, home: home) == nil else { return nil }
         if item.flags.contains(.datalessCloud) { return "Cloud placeholders are protected." }
         if item.flags.contains(.hardLinked) { return "Files with multiple links are protected." }
         if item.flags.contains(.gitWorktree) { return "Git worktrees are protected." }
         if item.flags.contains(.permissionLimited) { return "Access is limited. This item can’t be verified." }
         if item.cleanup == .systemManaged { return "Managed by macOS. Unavailable for cleanup." }
         if item.cleanup == .manageInApp { return "App-managed item. Unavailable for cleanup." }
-        if location(item.path) != nil {
-            if item.isDirectory == true || item.isRemainder { return "Only individual files can be added." }
-            return "This file type or location isn’t eligible for cleanup."
+        if item.cleanup == .unclassified { return "Accounting entry. Unavailable for cleanup." }
+        if item.isDirectory != false || item.isRemainder || item.path.hasSuffix("/") {
+            return "Only individual files can be added."
         }
-        return nil
+        if item.allocatedBytes <= 0 { return "Empty or zero-allocation files can’t be cleaned up." }
+        let normalized = RuleEngine.normalizedPath(item.path, home: home)
+        if !normalized.hasPrefix("~/") { return "Files outside your home folder are protected." }
+        if isProtectedUserPath(normalized) { return "Protected folder or bundle. Unavailable for cleanup." }
+        let parts = normalized.dropFirst(2)
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .map(String.init)
+        if parts.dropLast().contains(where: { !safeDirectorySegment($0) }) {
+            return "Path contains invalid or unsafe folder names."
+        }
+        if let last = parts.last, !safeName(last) {
+            return "Hidden or special files are protected."
+        }
+        return "This file isn’t eligible for cleanup."
+    }
+
+    private static func safeDirectorySegment(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains(":") &&
+        name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&
+        name.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) &&
+            !CharacterSet.illegalCharacters.contains($0) && !CharacterSet.newlines.contains($0) }
     }
 
     package static func safeName(_ name: String) -> Bool {
@@ -66,6 +159,8 @@ package enum CleanupCategory: String, CaseIterable, Sendable {
     package func allows(_ name: String) -> Bool {
         guard Self.safeName(name) else { return false }
         switch self {
+        case .selected:
+            return true
         case .installers:
             return name.lowercased().hasSuffix(".dmg") || name.lowercased().hasSuffix(".pkg")
         case .packages:
