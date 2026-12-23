@@ -1,0 +1,71 @@
+namespace blood_sql_bench;
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let db_path = if args.len() > 0u64 { args[0u64] } else { "/tmp/dp-bsqlite-bench.db" }
+
+        let t0 = std.sys.Clock.now()
+        let ok = try {
+            let db = bsqlite.Database.open_rw(db_path)?
+            errdefer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE IF NOT EXISTS bucket_history (ts INTEGER NOT NULL, item_id TEXT NOT NULL, allocated_bytes INTEGER NOT NULL, PRIMARY KEY (ts, item_id))")?
+            let _ = db.exec("CREATE TABLE IF NOT EXISTS current_items (item_id TEXT PRIMARY KEY, name TEXT NOT NULL, allocated_bytes INTEGER NOT NULL, purpose TEXT NOT NULL)")?
+
+            // 1. Batched bucket_history writes: 20 snapshots x 500 items = 10,000 rows
+            let snap: i64 = 0
+            while snap < 20 {
+                let ts = 1700000000 + snap * 300
+                let _: i64 = db.transaction<i64> { mut tx =>
+                    let i: i64 = 0
+                    while i < 500 {
+                        let _ = tx.exec("INSERT OR REPLACE INTO bucket_history (ts, item_id, allocated_bytes) VALUES (${ts}, '/Users/demo/projects/repo-${i}', ${(i + 1) * 4096 + snap * 1024})")?
+                        i = i + 1
+                    }
+                    0
+                }?
+                snap = snap + 1
+            }
+            let t1 = std.sys.Clock.now()
+
+            // 2. Upsert 2,000 current_items in one transaction
+            let _: i64 = db.transaction<i64> { mut tx =>
+                let i: i64 = 0
+                while i < 2000 {
+                    let _ = tx.exec("INSERT OR REPLACE INTO current_items (item_id, name, allocated_bytes, purpose) VALUES ('/Users/demo/projects/repo-${i}', 'repo-${i}', ${(i + 1) * 8192}, 'Development')")?
+                    i = i + 1
+                }
+                0
+            }?
+            let t2 = std.sys.Clock.now()
+
+            // 3. 50 baseline range queries over bucket_history
+            let total_rows: u64 = 0u64
+            let q: i64 = 0
+            while q < 50 {
+                let cutoff = 1700000000 + (q % 10) * 300
+                let rows = db.query("SELECT item_id, allocated_bytes FROM bucket_history WHERE ts = ${cutoff}")?
+                total_rows = total_rows + rows.len()
+                q = q + 1
+            }
+            let t3 = std.sys.Clock.now()
+
+            bsqlite.Database.close(move db)
+
+            let write_hist_ms = (t1 - t0).to_f64() / 1_000_000.0
+            let upsert_ms = (t2 - t1).to_f64() / 1_000_000.0
+            let query_ms = (t3 - t2).to_f64() / 1_000_000.0
+            let total_ms = (t3 - t0).to_f64() / 1_000_000.0
+            let line = "bsqlite write10k_ms=${write_hist_ms} upsert2k_ms=${upsert_ms} query50_ms=${query_ms} total_ms=${total_ms} rows=${total_rows}\n"
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { std.sys.IoError { .. } => () }
+            true
+        } catch {
+            e => {
+                let msg = "bsqlite error: ${bsqlite.error_text(e)}\n"
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())? } catch { std.sys.IoError { .. } => () }
+                false
+            }
+        }
+        let _ = ok
+    }
+}

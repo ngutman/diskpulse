@@ -1,0 +1,7 @@
+Package {
+    name: "blood_sql_bench"
+    entry: "blood_sql_bench.main"
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Fs, .Clock, .Stdio, .Env, .Random] }
+    ]
+}

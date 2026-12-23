@@ -1,0 +1,10 @@
+Package {
+    name: "diskpulse_blood"
+    ffi: Ffi {
+        symbols: ["dp_darwin_*", "dp_blood_*"]
+        macos: Link {
+            c_sources: ["csrc/darwin_shim.c"]
+            include_dirs: ["csrc"]
+        }
+    }
+}

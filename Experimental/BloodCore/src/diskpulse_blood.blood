@@ -1,0 +1,331 @@
+namespace diskpulse_blood;
+
+@repr(C) @derive(Copy)
+pub struct DpShallowScanResult {
+    pub status: i32
+    pub dataless_files: i32
+    pub files: i64
+    pub allocated_bytes: i64
+    pub logical_bytes: i64
+}
+
+extern service DarwinShim {
+    fn stat_dir_shallow(
+        path: std.ffi.CStr,
+        mut out_stats: DpShallowScanResult
+    ) -> i32 = "dp_darwin_stat_dir_shallow";
+    fn alloc_copy(src: [u8]) -> u64 = "dp_darwin_alloc_copy";
+    fn free_addr(addr: u64) -> () = "dp_darwin_free_addr";
+}
+
+@derive(std.Json)
+pub struct ClassifyNodeRequest {
+    pub path: str
+    pub display_name: str
+    pub node_flags: u32
+    pub dataless_count: i64
+    pub home: str
+}
+
+@derive(std.Json)
+pub struct ComputeDeltasRequest {
+    pub current: Vec<diskpulse_blood.models.DeltaInputItem>
+    pub baseline: Vec<diskpulse_blood.models.DeltaBaselineEntry>
+    pub has_omitted: bool
+    pub omitted_bytes: i64
+    pub permission_limited_paths: Vec<str>
+    pub home: str
+    pub include_unchanged: bool
+}
+
+@derive(std.Json)
+pub struct EvaluateAlertsRequest {
+    pub rules: Vec<diskpulse_blood.models.AlertRuleDto>
+    pub container_ts: i64
+    pub container_used: i64
+    pub container_free: i64
+    pub items: Vec<diskpulse_blood.alerts.AlertEvalItem>
+    pub recent_events: Vec<diskpulse_blood.models.AlertEventDto>
+    pub trend_samples: Vec<diskpulse_blood.alerts.AlertTrendSample>
+    pub now_epoch: i64
+    pub home: str
+}
+
+@derive(std.Json)
+pub struct ProbeFileEntry {
+    pub path: str
+    pub expected_device: i32
+}
+
+@derive(std.Json)
+pub struct ProbeFilesRequest {
+    pub entries: Vec<ProbeFileEntry>
+}
+
+@derive(std.Json)
+pub struct ProbeFileResult {
+    pub path: str
+    pub allocated_bytes: i64
+    pub logical_bytes: i64
+    pub modified_epoch_sec: i64
+    pub has_modified: bool
+}
+
+fn export_json_bytes(json_str: str, mut out_len: u64) -> u64 needs { DarwinShim } {
+    let bytes = std.bytes.of_str(json_str)
+    out_len = bytes.len()
+    DarwinShim.alloc_copy(bytes.view_of())
+}
+
+pub fn scan_shallow_path(path: [u8]) -> DpShallowScanResult needs { DarwinShim } {
+    let result = DpShallowScanResult {
+        status: -1,
+        dataless_files: 0,
+        files: 0,
+        allocated_bytes: 0,
+        logical_bytes: 0,
+    }
+    provide { std.mem.Arena } {
+        let cpath = try {
+            std.ffi.CStr.from_bytes(path)?
+        } catch {
+            std.Malformed { .. } => {
+                result.status = -2
+                return result
+            }
+        }
+        let rc = DarwinShim.stat_dir_shallow(cpath, mut result)
+        if rc != 0 && result.status == 0 {
+            result.status = -1
+        }
+    }
+    result
+}
+
+@export("dp_blood_core_version")
+pub fn dp_blood_core_version() -> u32 {
+    1u32
+}
+
+@export("dp_blood_free_bytes")
+pub fn dp_blood_free_bytes(addr: u64) -> () {
+    provide { DarwinShim } {
+        DarwinShim.free_addr(addr)
+    }
+}
+
+@export("dp_blood_scan_shallow")
+pub fn dp_blood_scan_shallow(path: [u8]) -> DpShallowScanResult {
+    provide { DarwinShim } {
+        scan_shallow_path(path)
+    }
+}
+
+@export("dp_blood_scan_volume_json")
+pub fn dp_blood_scan_volume_json(opts_json: [u8], mut out_len: u64) -> u64 {
+    provide { DarwinShim, diskpulse_blood.scanner.DarwinFs, std.tasks.PoolTasks } {
+        let s = try {
+            std.text.from_utf8_slice(opts_json)?
+        } catch {
+            std.Malformed { .. } => {
+                out_len = 0u64
+                return 0u64
+            }
+        }
+        let opts = try {
+            std.json.decode<diskpulse_blood.scanner.ScanOptionsDto>(s)?
+        } catch {
+            std.json.Bad { .. } => {
+                out_len = 0u64
+                return 0u64
+            }
+        }
+        let summary = diskpulse_blood.scanner.scan_volume(opts)
+        let encoded = std.json.encode<diskpulse_blood.models.ScanSummaryDto>(summary)
+        export_json_bytes(encoded, mut out_len)
+    }
+}
+
+@export("dp_blood_probe_files_json")
+pub fn dp_blood_probe_files_json(req_json: [u8], mut out_len: u64) -> u64 {
+    provide { DarwinShim, diskpulse_blood.scanner.DarwinFs } {
+        let s = try {
+            std.text.from_utf8_slice(req_json)?
+        } catch {
+            std.Malformed { .. } => {
+                out_len = 0u64
+                return 0u64
+            }
+        }
+        let req = try {
+            std.json.decode<ProbeFilesRequest>(s)?
+        } catch {
+            std.json.Bad { .. } => {
+                out_len = 0u64
+                return 0u64
+            }
+        }
+        let results = Vec.new<ProbeFileResult>()
+        for entry in req.entries {
+            let st = diskpulse_blood.scanner.DarwinStat {
+                status: -1, dev: 0, ino: 0u64, nlink: 0u32, flags: 0u32,
+                allocated_bytes: 0, logical_bytes: 0, mtime_sec: 0,
+                is_dir: 0, is_reg: 0, is_dataless: 0, _pad: 0,
+            }
+            let ok = false
+            provide { std.mem.Arena } {
+                let pb = std.bytes.of_str(entry.path)
+                let cpath = try {
+                    std.ffi.CStr.from_bytes(pb.view_of())?
+                } catch {
+                    std.Malformed { .. } => continue
+                }
+                if diskpulse_blood.scanner.DarwinFs.lstat_path(cpath, mut st) == 0 {
+                    ok = true
+                }
+            }
+            if ok && st.is_reg != 0 && st.is_dataless == 0 {
+                if entry.expected_device == 0 || st.dev == entry.expected_device {
+                    results.push(ProbeFileResult {
+                        path: entry.path.clone(),
+                        allocated_bytes: st.allocated_bytes,
+                        logical_bytes: st.logical_bytes,
+                        modified_epoch_sec: st.mtime_sec,
+                        has_modified: st.mtime_sec > 0,
+                    })
+                }
+            }
+        }
+        let encoded = std.json.encode<Vec<ProbeFileResult>>(results)
+        export_json_bytes(encoded, mut out_len)
+    }
+}
+
+@export("dp_blood_classify_node_json")
+pub fn dp_blood_classify_node_json(req_json: [u8], mut out_len: u64) -> u64 {
+    provide { DarwinShim } {
+        let s = try {
+            std.text.from_utf8_slice(req_json)?
+        } catch {
+            std.Malformed { .. } => {
+                out_len = 0u64
+                return 0u64
+            }
+        }
+        let req = try {
+            std.json.decode<ClassifyNodeRequest>(s)?
+        } catch {
+            std.json.Bad { .. } => {
+                out_len = 0u64
+                return 0u64
+            }
+        }
+        let res = diskpulse_blood.rules.classify_node(req.path, req.display_name, req.node_flags, req.dataless_count, req.home)
+        let encoded = std.json.encode<diskpulse_blood.models.ClassificationResultDto>(res)
+        export_json_bytes(encoded, mut out_len)
+    }
+}
+
+@export("dp_blood_classify_batch_json")
+pub fn dp_blood_classify_batch_json(req_json: [u8], mut out_len: u64) -> u64 {
+    provide { DarwinShim } {
+        let s = try {
+            std.text.from_utf8_slice(req_json)?
+        } catch {
+            std.Malformed { .. } => {
+                out_len = 0u64
+                return 0u64
+            }
+        }
+        let reqs = try {
+            std.json.decode<Vec<ClassifyNodeRequest>>(s)?
+        } catch {
+            std.json.Bad { .. } => {
+                out_len = 0u64
+                return 0u64
+            }
+        }
+        let out = Vec.with_capacity<diskpulse_blood.models.ClassificationResultDto>(reqs.len())
+        for req in reqs {
+            out.push(diskpulse_blood.rules.classify_node(req.path, req.display_name, req.node_flags, req.dataless_count, req.home))
+        }
+        let encoded = std.json.encode<Vec<diskpulse_blood.models.ClassificationResultDto>>(out)
+        export_json_bytes(encoded, mut out_len)
+    }
+}
+
+@export("dp_blood_compute_deltas_json")
+pub fn dp_blood_compute_deltas_json(req_json: [u8], mut out_len: u64) -> u64 {
+    provide { DarwinShim } {
+        let s = try {
+            std.text.from_utf8_slice(req_json)?
+        } catch {
+            std.Malformed { .. } => {
+                out_len = 0u64
+                return 0u64
+            }
+        }
+        let req = try {
+            std.json.decode<ComputeDeltasRequest>(s)?
+        } catch {
+            std.json.Bad { .. } => {
+                out_len = 0u64
+                return 0u64
+            }
+        }
+        let out = diskpulse_blood.delta.compute_deltas(
+            req.current,
+            req.baseline,
+            req.has_omitted,
+            req.omitted_bytes,
+            req.permission_limited_paths,
+            req.home,
+            req.include_unchanged
+        )
+        let encoded = std.json.encode<Vec<diskpulse_blood.models.DeltaOutputEntry>>(out)
+        export_json_bytes(encoded, mut out_len)
+    }
+}
+
+@export("dp_blood_evaluate_alerts_json")
+pub fn dp_blood_evaluate_alerts_json(req_json: [u8], mut out_len: u64) -> u64 {
+    provide { DarwinShim } {
+        let s = try {
+            std.text.from_utf8_slice(req_json)?
+        } catch {
+            std.Malformed { .. } => {
+                out_len = 0u64
+                return 0u64
+            }
+        }
+        let req = try {
+            std.json.decode<EvaluateAlertsRequest>(s)?
+        } catch {
+            std.json.Bad { .. } => {
+                out_len = 0u64
+                return 0u64
+            }
+        }
+        let out = diskpulse_blood.alerts.evaluate_alerts(
+            req.rules,
+            req.container_ts,
+            req.container_used,
+            req.container_free,
+            req.items,
+            req.recent_events,
+            req.trend_samples,
+            req.now_epoch,
+            req.home
+        )
+        let encoded = std.json.encode<Vec<diskpulse_blood.models.AlertEventDto>>(out)
+        export_json_bytes(encoded, mut out_len)
+    }
+}
+
+test "shallow scan via darwin getattrlistbulk shim" {
+    let p = std.bytes.of_str(".")
+    let res = dp_blood_scan_shallow(p.view_of())
+    assert res.status == 0
+    assert res.files >= 1
+    assert res.logical_bytes > 0
+}

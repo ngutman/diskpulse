@@ -1,5 +1,6 @@
 import SwiftUI
 import DiskPulseCore
+import DiskPulseBlood
 import Darwin
 
 @main
@@ -13,6 +14,45 @@ struct DiskPulseApp: App {
 
     init() {
         let arguments = CommandLine.arguments
+        if arguments.contains("--engine-info") {
+            let useSwift = arguments.contains("--engine=swift")
+            let info = useSwift ? "engine=swift\n" : "engine=blood version=\(BloodRuntime.coreVersion)\n"
+            FileHandle.standardOutput.write(Data(info.utf8))
+            Darwin.exit(0)
+        }
+        if let index = arguments.firstIndex(of: "--bench-cabi") {
+            guard arguments.indices.contains(index + 1) else { Darwin.exit(64) }
+            let root = arguments[index + 1]
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            let sem = DispatchSemaphore(value: 0)
+            Task.detached {
+                do {
+                    try await LiveFlowVerifier.benchCABI(rootPath: root)
+                    Darwin.exit(0)
+                } catch {
+                    FileHandle.standardError.write(Data("C-ABI bench failed: \(error)\n".utf8))
+                    Darwin.exit(1)
+                }
+            }
+            sem.wait()
+        }
+        if let index = arguments.firstIndex(of: "--verify-live-flows") {
+            guard arguments.indices.contains(index + 1) else { Darwin.exit(64) }
+            let root = arguments[index + 1]
+            let useSwift = arguments.contains("--engine=swift")
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            let sem = DispatchSemaphore(value: 0)
+            Task.detached {
+                do {
+                    try await LiveFlowVerifier.run(rootPath: root, useSwift: useSwift)
+                    Darwin.exit(0)
+                } catch {
+                    FileHandle.standardError.write(Data("E2E flow verification failed: \(error)\n".utf8))
+                    Darwin.exit(1)
+                }
+            }
+            sem.wait()
+        }
         if let index = arguments.firstIndex(of: "--render-screenshots") {
             guard arguments.indices.contains(index + 1) else { Darwin.exit(64) }
             NSApplication.shared.setActivationPolicy(.prohibited)
@@ -57,7 +97,12 @@ struct DiskPulseApp: App {
 @MainActor private final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var model: AppViewModel = {
         if CommandLine.arguments.contains("--demo") { return AppViewModel(source: DemoDataSource()) }
-        return AppViewModel(source: LiveDataSource())
+        if CommandLine.arguments.contains("--engine=swift") { return AppViewModel(source: LiveDataSource()) }
+        let coordinator = DiskPulseCoordinator(
+            scanner: BloodFileScanner(),
+            ruleEngine: BloodRuleEngine()
+        )
+        return AppViewModel(source: LiveDataSource(coordinator: coordinator))
     }()
 
     private var quitMonitor: Any?

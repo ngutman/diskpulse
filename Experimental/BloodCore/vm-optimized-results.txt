@@ -1,0 +1,33 @@
+=== 1. Real /System/Volumes/Data Scan (Cold First Pass + Warm ABBA, Fixed Buffer + Depth-2 Work-Stealing) ===
+blood-cold-first wall=3.2682080000000013 user=0.10574599999999999 sys=1.5750950000000001 peakMiB=4.140625 files=193477 rows=157 allocated=8704311296 logical=11751914693 dedup=204804096 cloud=0 limited=154
+swift-warmup wall=2.378793 user=0.159463 sys=1.240677 peakMiB=6.27 files=193471 rows=225 allocated=8702758912 logical=11750577503 dedup=204804096 cloud=0 limited=154
+blood-warm-1a wall=2.0300480000000007 user=0.101297 sys=1.362147 peakMiB=4.375 files=193455 rows=157 allocated=8702701568 logical=11750007879 dedup=204804096 cloud=0 limited=154
+swift-warm-1a wall=1.838826 user=0.159300 sys=1.242595 peakMiB=6.11 files=193474 rows=225 allocated=8706158592 logical=11754170347 dedup=204804096 cloud=0 limited=154
+swift-warm-1b wall=2.778963 user=0.162370 sys=1.299407 peakMiB=6.08 files=193490 rows=225 allocated=8706748416 logical=11754943144 dedup=204804096 cloud=0 limited=154
+blood-warm-1b wall=1.7829929999999976 user=0.09334899999999999 sys=1.221977 peakMiB=4.28125 files=193491 rows=157 allocated=8706555904 logical=11754905167 dedup=204804096 cloud=0 limited=154
+
+=== 2. C-ABI Bridge Overhead (BloodFileScanner over C-ABI vs FastFileScanner, 40,200 files) ===
+cabi-swift-warmup wall_ms=38.41 files=40200 rows=1 allocated=212992000 logical=216268800 dedup=3276800
+cabi-blood-warmup wall_ms=19.99 files=40200 rows=1 allocated=212992000 logical=216268800 dedup=3276800
+cabi-swift-r1a wall_ms=30.79 files=40200 rows=1 allocated=212992000 logical=216268800 dedup=3276800
+cabi-blood-r1a wall_ms=16.17 files=40200 rows=1 allocated=212992000 logical=216268800 dedup=3276800
+cabi-blood-r1b wall_ms=16.27 files=40200 rows=1 allocated=212992000 logical=216268800 dedup=3276800
+cabi-swift-r1b wall_ms=37.06 files=40200 rows=1 allocated=212992000 logical=216268800 dedup=3276800
+cabi-swift-r2a wall_ms=35.27 files=40200 rows=1 allocated=212992000 logical=216268800 dedup=3276800
+cabi-blood-r2a wall_ms=18.51 files=40200 rows=1 allocated=212992000 logical=216268800 dedup=3276800
+cabi-blood-r2b wall_ms=17.19 files=40200 rows=1 allocated=212992000 logical=216268800 dedup=3276800
+cabi-swift-r2b wall_ms=30.36 files=40200 rows=1 allocated=212992000 logical=216268800 dedup=3276800
+
+=== 3. Persistence Benchmark: Blood bsqlite vs System libsqlite3 (10k writes + 2k upserts + 50 queries, ABBA) ===
+sqlite3 write10k_ms=27.560 upsert2k_ms=4.115 query50_ms=1.901 total_ms=33.576 rows=25000
+bsqlite write10k_ms=698.104583 upsert2k_ms=42.137625 query50_ms=7.04425 total_ms=747.286458 rows=25000
+bsqlite write10k_ms=578.289583 upsert2k_ms=38.146875 query50_ms=7.668125 total_ms=624.104583 rows=25000
+sqlite3 write10k_ms=29.085 upsert2k_ms=4.008 query50_ms=1.942 total_ms=35.035 rows=25000
+sqlite3 write10k_ms=29.313 upsert2k_ms=3.492 query50_ms=2.000 total_ms=34.805 rows=25000
+bsqlite write10k_ms=652.495667 upsert2k_ms=42.241208 query50_ms=7.007417 total_ms=701.744292 rows=25000
+bsqlite write10k_ms=700.9275 upsert2k_ms=48.997583 query50_ms=7.876917 total_ms=757.802 rows=25000
+sqlite3 write10k_ms=29.599 upsert2k_ms=3.842 query50_ms=2.010 total_ms=35.451 rows=25000
+
+=== 4. Live App Idle & FSEvents 2,000-File Burst Endurance (Blood vs Swift) ===
+live-blood idle_cpu=3.9% idle_rss=71.9MiB settled_cpu=42.6% settled_rss=72.0MiB post_burst_cpu=0.0% post_burst_rss=93.3MiB
+live-swift idle_cpu=0.0% idle_rss=82.0MiB settled_cpu=0.0% settled_rss=85.5MiB post_burst_cpu=0.0% post_burst_rss=85.3MiB

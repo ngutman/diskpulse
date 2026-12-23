@@ -4,14 +4,16 @@ import PackageDescription
 let package = Package(
     name: "DiskPulse",
     platforms: [
-        .macOS(.v14)
+        .macOS(.v15)
     ],
     products: [
         .library(name: "DiskPulseCore", targets: ["DiskPulseCore"]),
+        .library(name: "DiskPulseBlood", targets: ["DiskPulseBlood"]),
         .executable(name: "DiskPulse", targets: ["DiskPulse"])
     ],
     targets: [
         .systemLibrary(name: "CleanupPlatform"),
+        .systemLibrary(name: "DiskPulseBloodC"),
         .target(
             name: "DiskPulseCore",
             dependencies: ["CleanupPlatform"],
@@ -23,9 +25,19 @@ let package = Package(
                 .linkedFramework("Foundation")
             ]
         ),
+        .target(
+            name: "DiskPulseBlood",
+            dependencies: ["DiskPulseCore", "DiskPulseBloodC"],
+            path: "Sources/DiskPulseBlood",
+            linkerSettings: [
+                .unsafeFlags([
+                    "Experimental/BloodCore/build/libdiskpulse_blood.a"
+                ])
+            ]
+        ),
         .executableTarget(
             name: "DiskPulse",
-            dependencies: ["DiskPulseCore"],
+            dependencies: ["DiskPulseCore", "DiskPulseBlood"],
             path: "Sources/DiskPulse",
             linkerSettings: [
                 .linkedFramework("SwiftUI"),
@@ -36,7 +48,7 @@ let package = Package(
         ),
         .testTarget(
             name: "DiskPulseTests",
-            dependencies: ["DiskPulseCore", "DiskPulse"],
+            dependencies: ["DiskPulseCore", "DiskPulseBlood", "DiskPulse"],
             path: "Tests/DiskPulseTests"
         )
     ]

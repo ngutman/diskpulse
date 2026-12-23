@@ -1,0 +1,25 @@
+=== 1. Live End-to-End Flows (Ported DiskPulse.app — Blood Engine) ===
+[E2E:blood] Starting coordinator on /Users/admin/dp-e2e-work/flow-blood/watched
+[E2E:blood] Step 1 OK: Initial scan found 10485760 bytes in 7 items
+[E2E:blood] Step 2 OK: Growth verified (+83902464 bytes, windowDelta=+83902464, hardLinkDedup=OK, sparse=OK, alertFired=true)
+[E2E:blood] Step 3 OK: Deletion verified (-83886080 bytes reclaimed, final=10502144, alertRecovered=true)
+[E2E:blood] Step 4 OK: Clean shutdown & SQLite persisted (4096 bytes)
+[E2E:swift] Starting coordinator on /Users/admin/dp-e2e-work/flow-swift/watched
+[E2E:swift] Step 1 OK: Initial scan found 10485760 bytes in 7 items
+[E2E:swift] Step 2 OK: Growth verified (+83902464 bytes, windowDelta=+83902464, hardLinkDedup=OK, sparse=OK, alertFired=true)
+[E2E:swift] Step 3 OK: Deletion verified (-83886080 bytes reclaimed, final=10502144, alertRecovered=true)
+[E2E:swift] Step 4 OK: Clean shutdown & SQLite persisted (4096 bytes)
+
+=== 2. Live GUI App Launch & Idle Footprint inside VM (Blood Engine) ===
+LiveAppStatus: RUNNING (pid=706)
+LiveAppFootprint: pid=706 cpu=4.0% rss=73.6MiB comm=/Users/admin/dp-e2e-work/DiskPulse.app/Contents/MacOS/DiskPulse
+LiveSQLiteSize: 4096 bytes
+LiveAppShutdown: OK
+
+=== 3. Real macOS Volume Scan Benchmark (/System/Volumes/Data inside VM, ABBA) ===
+swift-data-warmup wall=2.207898 user=0.155194 sys=1.243165 peakMiB=6.20 files=193913 rows=225 allocated=8720474112 logical=11766457425 dedup=204816384 cloud=0 limited=154
+blood-data-warmup wall=1.7489969999999957 user=0.110854 sys=1.232353 peakMiB=5.84375 files=191478 rows=161 allocated=8696025088 logical=11699808403 dedup=204734464 cloud=0 limited=154
+swift-data-1 wall=1.814100 user=0.149194 sys=1.053221 peakMiB=6.12 files=193917 rows=225 allocated=8721498112 logical=11766780149 dedup=204816384 cloud=0 limited=154
+blood-data-1 wall=1.8162930000000017 user=0.110858 sys=1.200879 peakMiB=5.703125 files=191481 rows=161 allocated=8696160256 logical=11700320271 dedup=204734464 cloud=0 limited=154
+blood-data-2 wall=2.636591000000003 user=0.11589 sys=1.354704 peakMiB=6.28125 files=191481 rows=161 allocated=8695939072 logical=11699060472 dedup=204734464 cloud=0 limited=154
+swift-data-2 wall=2.347649 user=0.157798 sys=1.170542 peakMiB=6.06 files=193923 rows=225 allocated=8723816448 logical=11767812321 dedup=204816384 cloud=0 limited=154

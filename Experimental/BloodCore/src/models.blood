@@ -1,0 +1,170 @@
+namespace diskpulse_blood.models;
+
+@derive(Copy, std.Eq, std.Json)
+pub enum PurposeCategory {
+    Development,
+    ContainersAndVMs,
+    AppsAndSupport,
+    AiAndModels,
+    Personal,
+    BackupsAndSync,
+    SystemAndCaches,
+    OtherData,
+    Unattributed,
+}
+
+pub fn purpose_raw(p: PurposeCategory) -> str {
+    match p {
+        PurposeCategory.Development => "Development",
+        PurposeCategory.ContainersAndVMs => "Containers & VMs",
+        PurposeCategory.AppsAndSupport => "Apps & support",
+        PurposeCategory.AiAndModels => "AI & models",
+        PurposeCategory.Personal => "Personal",
+        PurposeCategory.BackupsAndSync => "Backups & sync",
+        PurposeCategory.SystemAndCaches => "System & caches",
+        PurposeCategory.OtherData => "Other data",
+        PurposeCategory.Unattributed => "Unattributed",
+    }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum CleanupTier {
+    KeepByDefault,
+    ManageInApp,
+    ReviewProjects,
+    ArchiveOrOffload,
+    ReviewCaches,
+    SystemManaged,
+    Unclassified,
+}
+
+pub fn cleanup_raw(c: CleanupTier) -> str {
+    match c {
+        CleanupTier.KeepByDefault => "Keep by default",
+        CleanupTier.ManageInApp => "Manage in app",
+        CleanupTier.ReviewProjects => "Review projects",
+        CleanupTier.ArchiveOrOffload => "Archive or offload",
+        CleanupTier.ReviewCaches => "Review caches",
+        CleanupTier.SystemManaged => "System managed",
+        CleanupTier.Unclassified => "Unclassified",
+    }
+}
+
+pub fn cleanup_default_guidance(c: CleanupTier) -> str {
+    match c {
+        CleanupTier.KeepByDefault => "May include unique records, settings, or backup history. Keep unless you know it is obsolete.",
+        CleanupTier.ManageInApp => "Review and prune inside the owning application or package manager.",
+        CleanupTier.ReviewProjects => "Check for unpublished changes, open files, and active branches before removing.",
+        CleanupTier.ArchiveOrOffload => "Verify another copy or completed cloud sync before moving originals off the SSD.",
+        CleanupTier.ReviewCaches => "Caches can refill automatically or share APFS blocks with active projects. Check before clearing.",
+        CleanupTier.SystemManaged => "Managed by macOS. Do not delete directly.",
+        CleanupTier.Unclassified => "Accounting difference or unclassified path; not a cleanup estimate.",
+    }
+}
+
+// APFSFlags bitmask matching Swift OptionSet rawValue
+pub fn flag_sparse() -> u32 { 1u32 }
+pub fn flag_clone_heavy() -> u32 { 2u32 }
+pub fn flag_hard_linked() -> u32 { 4u32 }
+pub fn flag_dataless_cloud() -> u32 { 8u32 }
+pub fn flag_permission_limited() -> u32 { 16u32 }
+pub fn flag_git_worktree() -> u32 { 32u32 }
+pub fn flag_snapshot_pinned_risk() -> u32 { 64u32 }
+
+@derive(std.Json)
+pub struct ScannedNodeDto {
+    pub path: str
+    pub display_name: str
+    pub allocated_bytes: i64
+    pub logical_bytes: i64
+    pub file_count: i64
+    pub is_directory: bool
+    pub modified_epoch_sec: i64
+    pub has_modified: bool
+    pub flags: u32
+    pub volume_name: str
+    pub dataless_placeholder_count: i64
+    pub dataless_logical_bytes: i64
+}
+
+@derive(std.Json)
+pub struct PermissionLimitedDto {
+    pub path: str
+    pub errno_code: i32
+    pub is_likely_fda_fixable: bool
+}
+
+@derive(std.Json)
+pub struct ScanSummaryDto {
+    pub root_path: str
+    pub nodes: Vec<ScannedNodeDto>
+    pub tracked_large_files: Vec<ScannedNodeDto>
+    pub permission_limited: Vec<PermissionLimitedDto>
+    pub total_allocated_bytes: i64
+    pub total_logical_bytes: i64
+    pub hard_link_saved_bytes: i64
+    pub dataless_file_count: i64
+    pub dataless_logical_bytes: i64
+    pub total_files_visited: i64
+}
+
+@derive(std.Json)
+pub struct ClassificationResultDto {
+    pub id: str
+    pub name: str
+    pub path: str
+    pub purpose: str
+    pub software: str
+    pub location: str
+    pub cleanup: str
+    pub safety_note: str
+    pub apfs_caveat: str
+    pub flags: u32
+    pub is_remainder: bool
+}
+
+@derive(std.Json)
+pub struct DeltaInputItem {
+    pub id: str
+    pub allocated_bytes: i64
+}
+
+@derive(std.Json)
+pub struct DeltaBaselineEntry {
+    pub id: str
+    pub bytes: i64
+}
+
+@derive(std.Json)
+pub struct DeltaOutputEntry {
+    pub id: str
+    pub delta_bytes: i64
+    pub previous_bytes: i64
+    pub is_missing: bool
+    pub became_restricted: bool
+}
+
+@derive(std.Json)
+pub struct AlertRuleDto {
+    pub id: str
+    pub title: str
+    pub kind: str
+    pub threshold_bytes: i64
+    pub window_seconds: i64
+    pub window_label: str
+    pub target_match: str
+    pub is_enabled: bool
+    pub cooldown_minutes: i64
+    pub snoozed_until_epoch: i64
+}
+
+@derive(std.Json)
+pub struct AlertEventDto {
+    pub rule_id: str
+    pub triggered_at_epoch: i64
+    pub title: str
+    pub detail: str
+    pub observed_bytes: i64
+    pub is_active: bool
+    pub threshold_bytes: i64
+}
