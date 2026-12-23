@@ -13,6 +13,27 @@ struct DiskPulseApp: App {
 
     init() {
         let arguments = CommandLine.arguments
+        if arguments.contains("--engine-info") {
+            let info = "engine=blood version=\(BloodRuntime.coreVersion)\n"
+            FileHandle.standardOutput.write(Data(info.utf8))
+            Darwin.exit(0)
+        }
+        if let index = arguments.firstIndex(of: "--verify-live-flows") {
+            guard arguments.indices.contains(index + 1) else { Darwin.exit(64) }
+            let root = arguments[index + 1]
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            let sem = DispatchSemaphore(value: 0)
+            Task.detached {
+                do {
+                    try await LiveFlowVerifier.run(rootPath: root)
+                    Darwin.exit(0)
+                } catch {
+                    FileHandle.standardError.write(Data("E2E flow verification failed: \(error)\n".utf8))
+                    Darwin.exit(1)
+                }
+            }
+            sem.wait()
+        }
         if let index = arguments.firstIndex(of: "--render-screenshots") {
             guard arguments.indices.contains(index + 1) else { Darwin.exit(64) }
             NSApplication.shared.setActivationPolicy(.prohibited)
@@ -61,6 +82,7 @@ struct DiskPulseApp: App {
     }()
 
     private var quitMonitor: Any?
+    private var termSource: DispatchSourceSignal?
 
     // Dock sends a Quit Apple event. AppKit otherwise rejects it before consulting
     // applicationShouldTerminate while a document-modal sheet is open.
@@ -86,6 +108,23 @@ struct DiskPulseApp: App {
             }
         }
         (model.source as? LiveDataSource)?.start()
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            guard let self else { exit(0) }
+            if let live = self.model.source as? LiveDataSource {
+                self.model.beginTermination()
+                Task { @MainActor in
+                    await self.model.cleanup?.waitForCompletion()
+                    await live.stop()
+                    exit(0)
+                }
+            } else {
+                exit(0)
+            }
+        }
+        source.resume()
+        termSource = source
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

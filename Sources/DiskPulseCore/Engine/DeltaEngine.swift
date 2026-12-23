@@ -1,3 +1,4 @@
+import DiskPulseBloodC
 import Foundation
 
 public struct TrendMetrics: Sendable {
@@ -9,6 +10,26 @@ public struct TrendMetrics: Sendable {
 }
 
 public enum DeltaEngine {
+    private struct BloodDeltaReq: Encodable {
+        struct Item: Encodable { let id: String; let allocated_bytes: Int64 }
+        struct Base: Encodable { let id: String; let bytes: Int64 }
+        let current: [Item]
+        let baseline: [Base]
+        let has_omitted: Bool
+        let omitted_bytes: Int64
+        let permission_limited_paths: [String]
+        let home: String
+        let include_unchanged: Bool
+    }
+
+    private struct BloodDeltaOut: Decodable {
+        let id: String
+        let delta_bytes: Int64
+        let previous_bytes: Int64
+        let is_missing: Bool
+        let became_restricted: Bool
+    }
+
     public static func computeDeltas(
         current: [ClassifiedItem],
         baseline: [String: Int64],
@@ -17,65 +38,57 @@ public enum DeltaEngine {
         permissionLimitedPaths: [PermissionLimitedEntry] = [],
         includeUnchanged: Bool = true
     ) -> [DeltaEntry] {
-        // No recorded baseline on first launch. Do not report the entire SSD as new growth.
-        var missing = baseline
-        var outside: Int64 = 0
-        var result: [DeltaEntry] = []
-        result.reserveCapacity(includeUnchanged ? current.count : 32)
-        for item in current {
-            let recorded = missing.removeValue(forKey: item.id)
-            if omittedBytes != nil && recorded == nil { outside += item.allocatedBytes }
-            let previous = recorded ?? (baseline.isEmpty || omittedBytes != nil ? item.allocatedBytes : 0)
-            let delta = item.allocatedBytes - previous
-            if includeUnchanged || delta != 0 {
-                result.append(DeltaEntry(item: item, window: window, deltaBytes: delta, previousBytes: previous))
+        let req = BloodDeltaReq(
+            current: current.map { .init(id: $0.id, allocated_bytes: $0.allocatedBytes) },
+            baseline: baseline.map { .init(id: $0.key, bytes: $0.value) },
+            has_omitted: omittedBytes != nil,
+            omitted_bytes: omittedBytes ?? 0,
+            permission_limited_paths: permissionLimitedPaths.map(\.path),
+            home: NSHomeDirectory(),
+            include_unchanged: includeUnchanged
+        )
+        let rows: [BloodDeltaOut] = (try? BloodRuntime.invokeJSON(req) { ptr, len, outLen in
+            dp_blood_compute_deltas_json(ptr, len, outLen)
+        }) ?? []
+
+        let itemsById = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return rows.map { row in
+            if let existing = itemsById[row.id] {
+                return DeltaEntry(item: existing, window: window, deltaBytes: row.delta_bytes, previousBytes: row.previous_bytes)
             }
-        }
-        // The tail has a known total but no individual history. Keep current
-        // allocations on their real rows and expose only the aggregate change.
-        if let omittedBytes, outside != omittedBytes {
-            let item = ClassifiedItem(
-                id: "history:outside-baseline", name: "Other changes outside the saved top 500",
-                path: "History · other changes", allocatedBytes: 0, logicalBytes: 0,
-                purpose: .unattributed, software: "Previous snapshot", location: "Previous snapshot",
-                cleanup: .unclassified, volume: "Unknown",
-                safetyNote: "Current allocations are listed on their individual rows.",
-                apfsCaveat: "Only the combined allocation of smaller items was retained in this snapshot.",
-                attribution: ProcessAttribution(confidence: .shortLivedUnknown, ownerLabel: "Previous snapshot"))
-            result.append(DeltaEntry(item: item, window: window, deltaBytes: outside - omittedBytes, previousBytes: omittedBytes))
-        }
-        let limitedNormalized = permissionLimitedPaths.map { RuleEngine.normalizedPath($0.path).lowercased() }
-        // A disappeared bucket offsets growth. Check whether it became permission-limited
-        // (e.g. after a TCC/signing change) rather than actually deleted.
-        for (id, previous) in missing where previous != 0 {
-            let normalizedID = RuleEngine.normalizedPath(id).lowercased()
-            let becameRestricted = !limitedNormalized.isEmpty && limitedNormalized.contains { limited in
-                normalizedID == limited || normalizedID.under(limited) || limited.under(normalizedID)
+            if row.id == "history:outside-baseline" {
+                let item = ClassifiedItem(
+                    id: row.id, name: "Other changes outside the saved top 500",
+                    path: "History · other changes", allocatedBytes: 0, logicalBytes: 0,
+                    purpose: .unattributed, software: "Previous snapshot", location: "Previous snapshot",
+                    cleanup: .unclassified, volume: "Unknown",
+                    safetyNote: "Current allocations are listed on their individual rows.",
+                    apfsCaveat: "Only the combined allocation of smaller items was retained in this snapshot.",
+                    attribution: ProcessAttribution(confidence: .shortLivedUnknown, ownerLabel: "Previous snapshot"))
+                return DeltaEntry(item: item, window: window, deltaBytes: row.delta_bytes, previousBytes: row.previous_bytes)
             }
+            let restricted = row.became_restricted
             let item = ClassifiedItem(
-                id: id,
-                name: (id as NSString).lastPathComponent,
-                path: id,
+                id: row.id,
+                name: (row.id as NSString).lastPathComponent,
+                path: row.id,
                 allocatedBytes: 0,
                 logicalBytes: 0,
-                purpose: becameRestricted ? .unattributed : .otherData,
-                software: becameRestricted ? "Permission changed" : "Previous snapshot",
-                location: becameRestricted ? "Coverage" : "Previous snapshot",
+                purpose: restricted ? .unattributed : .otherData,
+                software: restricted ? "Permission changed" : "Previous snapshot",
+                location: restricted ? "Coverage" : "Previous snapshot",
                 cleanup: .unclassified,
                 volume: "Unknown",
-                safetyNote: becameRestricted
+                safetyNote: restricted
                     ? "This folder became unreadable since the baseline snapshot due to macOS folder permissions. It was not deleted — grant access in Coverage or reset the baseline."
                     : "Absent from the latest scan. A missing item does not confirm deletion.",
-                apfsCaveat: becameRestricted
+                apfsCaveat: restricted
                     ? "Unreadable bytes moved into Data volume difference (Unattributed) rather than being freed."
                     : "A change in permissions or grouping can also account for this difference.",
-                flags: becameRestricted ? [.permissionLimited] : [],
+                flags: restricted ? [.permissionLimited] : [],
                 attribution: ProcessAttribution(confidence: .shortLivedUnknown,
-                                                ownerLabel: becameRestricted ? "Permission limited" : "Previous snapshot"))
-            result.append(DeltaEntry(item: item, window: window, deltaBytes: -previous, previousBytes: previous))
-        }
-        return result.sorted {
-            $0.deltaBytes.magnitude == $1.deltaBytes.magnitude ? $0.id < $1.id : $0.deltaBytes.magnitude > $1.deltaBytes.magnitude
+                                                ownerLabel: restricted ? "Permission limited" : "Previous snapshot"))
+            return DeltaEntry(item: item, window: window, deltaBytes: row.delta_bytes, previousBytes: row.previous_bytes)
         }
     }
 

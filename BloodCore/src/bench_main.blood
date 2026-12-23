@@ -1,0 +1,119 @@
+namespace diskpulse_blood.bench;
+
+@repr(C) @derive(Copy)
+pub struct DarwinTiming {
+    pub wall_sec: f64
+    pub user_sec: f64
+    pub sys_sec: f64
+    pub peak_mib: f64
+}
+
+extern service DarwinTimingSvc {
+    fn get_timing(mut out: DarwinTiming) -> () = "dp_darwin_get_timing";
+}
+
+fn zero_timing() -> DarwinTiming {
+    DarwinTiming { wall_sec: 0.0, user_sec: 0.0, sys_sec: 0.0, peak_mib: 0.0 }
+}
+
+pub fn main() {
+    provide {
+        std.sys.Host,
+        DarwinTimingSvc,
+        diskpulse_blood.scanner.DarwinFs,
+        std.tasks.PoolTasks
+    } {
+        let args = std.os.args()
+        if args.len() < 1u64 {
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Usage: blood-bench <scan|rules|deltas> ...\n").view_of())? } catch { std.sys.IoError { .. } => () }
+            return
+        }
+        let mode = args[0u64]
+        if mode == "scan" && args.len() >= 3u64 {
+            let label = args[1u64]
+            let root = args[2u64]
+            let opts = diskpulse_blood.scanner.ScanOptionsDto {
+                root_path: root.clone(),
+                volume_name: "Corpus",
+                max_detail_depth: 12,
+                min_separate_node_bytes: 50_000_000,
+                max_tracked_large_files: 50,
+                excluded_prefixes: Vec.new<str>(),
+                throttle_io: false,
+                expected_root_device: 0,
+                shallow_direct_files_only: false,
+                parallelize: true,
+            }
+            let before = zero_timing()
+            let after = zero_timing()
+            DarwinTimingSvc.get_timing(mut before)
+            let res = diskpulse_blood.scanner.scan_volume(opts)
+            DarwinTimingSvc.get_timing(mut after)
+            let wall = after.wall_sec - before.wall_sec
+            let user = after.user_sec - before.user_sec
+            let sys = after.sys_sec - before.sys_sec
+            let line = "${label} wall=${wall} user=${user} sys=${sys} peakMiB=${after.peak_mib} files=${res.total_files_visited} rows=${res.nodes.len()} allocated=${res.total_allocated_bytes} logical=${res.total_logical_bytes} dedup=${res.hard_link_saved_bytes} cloud=${res.dataless_file_count} limited=${res.permission_limited.len()}\n"
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { std.sys.IoError { .. } => () }
+        } else if mode == "rules" {
+            let iters: i64 = 10000
+            let paths = Vec.new<str>()
+            paths.push("/Users/demo/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw")
+            paths.push("/Users/demo/Library/Developer/Xcode/DerivedData/App-abc123")
+            paths.push("/Users/demo/.cache/huggingface/hub/models--demo--Llama-3-70B-GGUF")
+            paths.push("/Users/demo/Pictures/Photos Library.photoslibrary")
+            paths.push("/Users/demo/Library/pnpm/store/v3/files")
+            paths.push("/Users/demo/projects/web-app/node_modules")
+            paths.push("/opt/homebrew/Cellar/ffmpeg/7.0")
+            paths.push("/private/var/db/uuidtext")
+            paths.push("/Users/demo/Documents/report.pdf")
+            paths.push("/Applications/Visual Studio Code.app")
+
+            let before = zero_timing()
+            let after = zero_timing()
+            DarwinTimingSvc.get_timing(mut before)
+            let checksum: i64 = 0
+            let i: i64 = 0
+            while i < iters {
+                for p in paths {
+                    let c = diskpulse_blood.rules.classify_node(p, "item", 0u32, 0, "/Users/demo")
+                    checksum = checksum + c.software.len().to_i64()
+                }
+                i = i + 1
+            }
+            DarwinTimingSvc.get_timing(mut after)
+            let wall = after.wall_sec - before.wall_sec
+            let user = after.user_sec - before.user_sec
+            let line = "blood-rules count=100000 wall=${wall} user=${user} peakMiB=${after.peak_mib} checksum=${checksum}\n"
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { std.sys.IoError { .. } => () }
+        } else if mode == "deltas" {
+            let n: i64 = 2000
+            let cur = Vec.new<diskpulse_blood.models.DeltaInputItem>()
+            let base = Vec.new<diskpulse_blood.models.DeltaBaselineEntry>()
+            let i: i64 = 0
+            while i < n {
+                let id = "/Users/demo/projects/repo-${i}/build"
+                cur.push(diskpulse_blood.models.DeltaInputItem { id: id.clone(), allocated_bytes: (i + 1) * 4096 })
+                if i % 5 != 0 {
+                    base.push(diskpulse_blood.models.DeltaBaselineEntry { id: id, bytes: i * 4096 })
+                }
+                i = i + 1
+            }
+            let lim = Vec.new<str>()
+            let before = zero_timing()
+            let after = zero_timing()
+            DarwinTimingSvc.get_timing(mut before)
+            let total_rows: i64 = 0
+            let iter: i64 = 0
+            while iter < 50 {
+                let out = diskpulse_blood.delta.compute_deltas(cur.clone(), base.clone(), false, 0, lim.clone(), "/Users/demo", false)
+                total_rows = total_rows + out.len().to_i64()
+                iter = iter + 1
+            }
+            DarwinTimingSvc.get_timing(mut after)
+            let wall = after.wall_sec - before.wall_sec
+            let user = after.user_sec - before.user_sec
+            let line = "blood-deltas iters=50 items=2000 wall=${wall} user=${user} peakMiB=${after.peak_mib} totalRows=${total_rows}\n"
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+}

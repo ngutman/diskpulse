@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "DiskPulse",
     platforms: [
-        .macOS(.v14)
+        .macOS(.v15)
     ],
     products: [
         .library(name: "DiskPulseCore", targets: ["DiskPulseCore"]),
@@ -12,11 +12,15 @@ let package = Package(
     ],
     targets: [
         .systemLibrary(name: "CleanupPlatform"),
+        .systemLibrary(name: "DiskPulseBloodC"),
         .target(
             name: "DiskPulseCore",
-            dependencies: ["CleanupPlatform"],
+            dependencies: ["CleanupPlatform", "DiskPulseBloodC"],
             path: "Sources/DiskPulseCore",
             linkerSettings: [
+                .unsafeFlags([
+                    "BloodCore/build/libdiskpulse_blood.a"
+                ]),
                 .linkedLibrary("sqlite3"),
                 .linkedFramework("CoreServices"),
                 .linkedFramework("DiskArbitration"),

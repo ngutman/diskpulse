@@ -1,0 +1,531 @@
+namespace diskpulse_blood.rules;
+
+pub struct RuleMatch {
+    pub purpose: diskpulse_blood.models.PurposeCategory
+    pub software: str
+    pub cleanup: diskpulse_blood.models.CleanupTier
+    pub note: str
+    pub flags: u32
+    pub caveat: str
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn under_one(path: str, root: str) -> bool {
+    if path == root { return true }
+    if root == "/" { return path.starts_with("/") }
+    if path.len() <= root.len() { return false }
+    path.starts_with(root) && path.byte(root.len()) == 47u8
+}
+
+pub fn normalized_path(path: str, home: str) -> str {
+    let v = path.clone()
+    let data = "/System/Volumes/Data"
+    if under_one(v, data) {
+        let rest: view str = v[data.len()..v.len()]
+        v = rest.to_owned()
+    }
+    while v.len() > 1u64 && v.byte(v.len() - 1u64) == 47u8 {
+        let trimmed: view str = v[0u64..v.len() - 1u64]
+        v = trimmed.to_owned()
+    }
+    if !home.is_empty() && under_one(v, home) {
+        let suffix: view str = v[home.len()..v.len()]
+        return "~${suffix}"
+    }
+    if v.is_empty() { return "/" }
+    v
+}
+
+pub fn location_for(p: str) -> str {
+    if under_one(p, "/applications") || under_one(p, "~/applications") { return "Applications" }
+    if under_one(p, "~/library") { return "User Library" }
+    if under_one(p, "~/workspace") || under_one(p, "~/projects") || under_one(p, "~/developer") || under_one(p, "~/code") {
+        return "Projects & workspace"
+    }
+    if p.starts_with("~/.") { return "Hidden home folders" }
+    if under_one(p, "~") { return "Other home folders" }
+    if under_one(p, "/library") { return "Shared Library" }
+    if under_one(p, "/private") || under_one(p, "/var") || under_one(p, "/tmp") { return "Private & temporary" }
+    if under_one(p, "/system") { return "System assets" }
+    "Other data paths"
+}
+
+fn match_vendor(p: str) -> Option<str> {
+    if p.contains("adobe") { return .Some("Adobe") }
+    if p.contains("jetbrains") || p.contains("intellij") || p.contains("pycharm") || p.contains("webstorm")
+        || p.contains("goland") || p.contains("datagrip") || p.contains("clion") || p.contains("rider") {
+        return .Some("JetBrains")
+    }
+    if p.contains("google") || p.contains("chrome") || p.contains("chromium") { return .Some("Google & Chrome") }
+    if p.contains("visual studio code") || p.contains("vscode") || p.contains("application support/code/") { return .Some("VS Code") }
+    if p.contains("cursor") { return .Some("Cursor") }
+    if p.contains("microsoft") || p.contains("onedrive") || p.contains("office365") { return .Some("Microsoft") }
+    if p.contains("davinci") || p.contains("blackmagic") { return .Some("DaVinci Resolve") }
+    if p.contains("mozilla") || p.contains("firefox") { return .Some("Firefox") }
+    if p.contains("logioptions") || p.contains("logitech") { return .Some("Logitech") }
+    if p.contains("slack") { return .Some("Slack") }
+    if p.contains("discord") { return .Some("Discord") }
+    if p.contains("steam") { return .Some("Steam") }
+    if p.contains("zoom") { return .Some("Zoom") }
+    if p.contains("whatsapp") { return .Some("WhatsApp") }
+    if p.contains("autodesk") { return .Some("Autodesk") }
+    if p.contains("spotify") { return .Some("Spotify") }
+    if p.contains("docker") { return .Some("Docker") }
+    if p.contains("claude") { return .Some("Claude") }
+    if p.contains("codex") { return .Some("Codex") }
+    if p.contains("parallels") { return .Some("Parallels") }
+    if p.contains("dropbox") { return .Some("Dropbox") }
+    .None
+}
+
+fn shared_caveat() -> str {
+    "APFS clones can share blocks with active projects. Allocated size can exceed recoverable space."
+}
+
+fn project_note() -> str {
+    "Check active sessions, local changes, untracked files and unpublished branches before removing a checkout."
+}
+
+fn make_rule(
+    purpose: diskpulse_blood.models.PurposeCategory,
+    software: str,
+    cleanup: diskpulse_blood.models.CleanupTier,
+    note: str,
+    flags: u32,
+    caveat: str
+) -> RuleMatch {
+    let final_note = if note.is_empty() { diskpulse_blood.models.cleanup_default_guidance(cleanup) } else { note.clone() }
+    RuleMatch {
+        purpose: purpose,
+        software: software.clone(),
+        cleanup: cleanup,
+        note: final_note,
+        flags: flags,
+        caveat: caveat.clone(),
+    }
+}
+
+fn has_segment(p: str, target: str) -> bool {
+    let parts = p.split("/")
+    for part in parts {
+        if part == target { return true }
+    }
+    false
+}
+
+pub fn match_rule(path: str) -> RuleMatch {
+    let p = ascii_lower(path)
+    if under_one(p, "/nix") || p == "nix store" || p.ends_with("/nix store") {
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.Development,
+            "Nix",
+            diskpulse_blood.models.CleanupTier.ManageInApp,
+            "Review generations and dependencies through Nix. Never remove store paths by hand.",
+            0u32,
+            ""
+        )
+    }
+    if under_one(p, "/applications/xcode.app") || under_one(p, "~/applications/xcode.app")
+        || under_one(p, "/library/developer") || under_one(p, "~/library/developer")
+        || p.contains("simulatorruntime") {
+        let note = if p.contains("simulatorruntime") {
+            "Manage runtimes in Xcode. Removing one affects every simulator using that version."
+        } else {
+            "Manage Xcode components and project data in Xcode."
+        }
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.Development,
+            "Xcode & developer tools",
+            diskpulse_blood.models.CleanupTier.ManageInApp,
+            note,
+            diskpulse_blood.models.flag_clone_heavy(),
+            shared_caveat()
+        )
+    }
+    if under_one(p, "/system") || under_one(p, "/private/var") || under_one(p, "/var") {
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.SystemAndCaches,
+            "macOS & services",
+            diskpulse_blood.models.CleanupTier.SystemManaged,
+            "",
+            0u32,
+            ""
+        )
+    }
+    if under_one(p, "/applications") || under_one(p, "~/applications") {
+        let parts = path.split("/")
+        let start: u64 = if p.starts_with("~") { 2u64 } else { 2u64 }
+        let chosen = "Other apps & support"
+        let joined = std.bytes.Bytes.new()
+        let i: u64 = start
+        let found_app = false
+        while i < parts.len() {
+            let seg = parts[i]
+            if !seg.is_empty() {
+                if !joined.is_empty() { joined.push_byte(47u8) }
+                joined.push_str(seg)
+                let seg_lower = ascii_lower(seg)
+                if !found_app && seg_lower.ends_with(".app") {
+                    let stem: view str = seg[0u64..seg.len() - 4u64]
+                    chosen = stem.to_owned()
+                    found_app = true
+                } else if !found_app && chosen == "Other apps & support" {
+                    chosen = seg.clone()
+                }
+            }
+            i = i + 1u64
+        }
+        let joined_str = try { joined.to_str()? } catch { std.Malformed { .. } => "" }
+        let sw = match match_vendor(ascii_lower(joined_str)) {
+            .Some(v) => v,
+            .None => chosen,
+        }
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.AppsAndSupport,
+            sw,
+            diskpulse_blood.models.CleanupTier.ManageInApp,
+            "Use the app's uninstaller if unused. Settings and personal data may be stored separately.",
+            0u32,
+            ""
+        )
+    }
+    if p == "docker.raw" || p.ends_with("/docker.raw") || has_segment(p, "com.docker.docker") {
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.ContainersAndVMs,
+            "Docker",
+            diskpulse_blood.models.CleanupTier.ManageInApp,
+            "Inspect images and volumes in Docker Desktop. Never delete Docker.raw directly, as it can contain databases.",
+            diskpulse_blood.models.flag_sparse(),
+            "Allocated blocks inside Docker disk image. Compact in Docker Desktop. Never delete Docker.raw directly."
+        )
+    }
+    if under_one(p, "~/parallels") || p.ends_with(".pvm") || p.contains(".pvm/") {
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.ContainersAndVMs,
+            "Parallels",
+            diskpulse_blood.models.CleanupTier.ManageInApp,
+            "Shut down the VM and verify a backup before moving it. Manage snapshots in Parallels.",
+            diskpulse_blood.models.flag_sparse(),
+            "Sparse virtual disks can use fewer blocks than their logical capacity."
+        )
+    }
+    if p.ends_with(".photoslibrary") || p.contains(".photoslibrary/") {
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.Personal,
+            "Photos",
+            diskpulse_blood.models.CleanupTier.ManageInApp,
+            "Includes originals, previews and a photo database. Manage the library in Photos and leave its contents intact.",
+            0u32,
+            ""
+        )
+    }
+    if under_one(p, "~/library/cloudstorage") || under_one(p, "~/library/mobile documents") || under_one(p, "~/dropbox") {
+        let owner = if p.contains("dropbox") {
+            "Dropbox"
+        } else if p.contains("onedrive") {
+            "Microsoft"
+        } else {
+            "Cloud storage"
+        }
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.BackupsAndSync,
+            owner,
+            diskpulse_blood.models.CleanupTier.ArchiveOrOffload,
+            "Confirm sync and verify the cloud copy before making files online-only through ${owner}.",
+            0u32,
+            "Dataless placeholders occupy little or no local space. Logical size includes online-only content."
+        )
+    }
+    if under_one(p, "/library/backblaze.bzpkg") {
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.BackupsAndSync,
+            "Backblaze",
+            diskpulse_blood.models.CleanupTier.KeepByDefault,
+            "Leave backup history and working data under Backblaze control.",
+            0u32,
+            ""
+        )
+    }
+    if under_one(p, "~/.cache/huggingface") || under_one(p, "~/.cache/whisper")
+        || under_one(p, "~/.ollama") || under_one(p, "~/.lmstudio") || p.contains("gguf") {
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.AiAndModels,
+            "Local AI models",
+            diskpulse_blood.models.CleanupTier.ManageInApp,
+            "Model weights may be shared by local launchers. Removing weights requires another download before offline use.",
+            0u32,
+            ""
+        )
+    }
+    if p.starts_with("/private/tmp/claude-") || p.starts_with("/tmp/claude-") {
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.SystemAndCaches,
+            "Claude",
+            diskpulse_blood.models.CleanupTier.KeepByDefault,
+            "Temporary directories may contain active work and session artifacts.",
+            0u32,
+            ""
+        )
+    }
+    if under_one(p, "~/.claude") || under_one(p, "~/library/application support/claude") || under_one(p, "~/.local/share/claude") {
+        let tier = if under_one(p, "~/.claude") {
+            diskpulse_blood.models.CleanupTier.KeepByDefault
+        } else {
+            diskpulse_blood.models.CleanupTier.ManageInApp
+        }
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.AiAndModels,
+            "Claude",
+            tier,
+            "Review local bundles in Claude. Preserve settings, projects and conversation history.",
+            0u32,
+            ""
+        )
+    }
+    if under_one(p, "~/documents/codex") || under_one(p, "~/.codex/worktrees") {
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.Development,
+            "Codex",
+            diskpulse_blood.models.CleanupTier.ReviewProjects,
+            project_note(),
+            0u32,
+            ""
+        )
+    }
+    if under_one(p, "~/.codex") || under_one(p, "~/library/application support/codex") {
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.AiAndModels,
+            "Codex",
+            diskpulse_blood.models.CleanupTier.KeepByDefault,
+            "Preserve session history, archived conversations and local configuration.",
+            0u32,
+            ""
+        )
+    }
+    if under_one(p, "~/workspace") || under_one(p, "~/projects") || under_one(p, "~/developer") || under_one(p, "~/code") {
+        let owner = if p.contains("worktree") { "Git worktrees" } else { "Projects & workspaces" }
+        if has_segment(p, ".git") {
+            return make_rule(
+                diskpulse_blood.models.PurposeCategory.Development,
+                owner,
+                diskpulse_blood.models.CleanupTier.KeepByDefault,
+                "Git objects and references may be shared by multiple worktrees.",
+                0u32,
+                ""
+            )
+        }
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.Development,
+            owner,
+            diskpulse_blood.models.CleanupTier.ReviewProjects,
+            project_note(),
+            0u32,
+            ""
+        )
+    }
+    if under_one(p, "~/library/pnpm/store") || under_one(p, "~/.pnpm-store") {
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.Development,
+            "pnpm",
+            diskpulse_blood.models.CleanupTier.ManageInApp,
+            "Review unused packages with pnpm. Projects may still reference the store.",
+            diskpulse_blood.models.flag_clone_heavy(),
+            shared_caveat()
+        )
+    }
+    if under_one(p, "~/.cache/uv") || under_one(p, "~/.local/share/uv") {
+        let purp = if under_one(p, "~/.cache/uv") {
+            diskpulse_blood.models.PurposeCategory.SystemAndCaches
+        } else {
+            diskpulse_blood.models.PurposeCategory.Development
+        }
+        return make_rule(
+            purp,
+            "uv",
+            diskpulse_blood.models.CleanupTier.ReviewCaches,
+            "Review with uv. Preserve installed tools and active environments.",
+            diskpulse_blood.models.flag_clone_heavy(),
+            shared_caveat()
+        )
+    }
+    if under_one(p, "/opt/homebrew") || under_one(p, "~/library/caches/homebrew") {
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.Development,
+            "Homebrew",
+            diskpulse_blood.models.CleanupTier.ManageInApp,
+            "Review packages through Homebrew to preserve active dependencies.",
+            0u32,
+            ""
+        )
+    }
+    if under_one(p, "~/.cargo") || under_one(p, "~/.rustup") {
+        return make_rule(diskpulse_blood.models.PurposeCategory.Development, "Rust & Cargo", diskpulse_blood.models.CleanupTier.ManageInApp, "", 0u32, "")
+    }
+    if under_one(p, "~/.nvm") {
+        return make_rule(diskpulse_blood.models.PurposeCategory.Development, "nvm", diskpulse_blood.models.CleanupTier.ManageInApp, "", 0u32, "")
+    }
+    if under_one(p, "~/.pyenv") {
+        return make_rule(diskpulse_blood.models.PurposeCategory.Development, "pyenv", diskpulse_blood.models.CleanupTier.ManageInApp, "", 0u32, "")
+    }
+    if under_one(p, "~/.gradle") {
+        return make_rule(diskpulse_blood.models.PurposeCategory.Development, "Gradle", diskpulse_blood.models.CleanupTier.ManageInApp, "", 0u32, "")
+    }
+    if under_one(p, "~/.bun") {
+        return make_rule(diskpulse_blood.models.PurposeCategory.Development, "Bun", diskpulse_blood.models.CleanupTier.ManageInApp, "", 0u32, "")
+    }
+    if under_one(p, "~/desktop") || under_one(p, "~/documents") || under_one(p, "~/downloads")
+        || under_one(p, "~/movies") || under_one(p, "~/pictures") || under_one(p, "~/music") {
+        return make_rule(diskpulse_blood.models.PurposeCategory.Personal, "Other personal files", diskpulse_blood.models.CleanupTier.ArchiveOrOffload, "", 0u32, "")
+    }
+    if under_one(p, "~/library/caches") || under_one(p, "~/.cache") || under_one(p, "/library/caches")
+        || under_one(p, "/private/tmp") || under_one(p, "/tmp") {
+        let sw = match match_vendor(p) { .Some(v) => v, .None => "Other apps & support" }
+        return make_rule(diskpulse_blood.models.PurposeCategory.SystemAndCaches, sw, diskpulse_blood.models.CleanupTier.ReviewCaches, "", 0u32, "")
+    }
+    if under_one(p, "~/library") || under_one(p, "/library") {
+        let sw = match match_vendor(p) { .Some(v) => v, .None => "Other apps & support" }
+        if sw == "Steam" {
+            return make_rule(
+                diskpulse_blood.models.PurposeCategory.AppsAndSupport,
+                sw,
+                diskpulse_blood.models.CleanupTier.ManageInApp,
+                "Review installed games in Steam and verify saved games first.",
+                0u32,
+                ""
+            )
+        }
+        return make_rule(
+            diskpulse_blood.models.PurposeCategory.AppsAndSupport,
+            sw,
+            diskpulse_blood.models.CleanupTier.KeepByDefault,
+            "May include profiles, settings, or personal records. Keep separate from disposable caches.",
+            0u32,
+            ""
+        )
+    }
+    make_rule(diskpulse_blood.models.PurposeCategory.OtherData, "Other files", diskpulse_blood.models.CleanupTier.KeepByDefault, "", 0u32, "")
+}
+
+pub fn friendly_display_name(display_name: str, rule_path: str) -> str {
+    let lower = ascii_lower(rule_path)
+    if lower.ends_with("/docker.raw") { return "Docker virtual disk" }
+    if lower.ends_with(".photoslibrary") { return "Photos Library" }
+    let parts = rule_path.split("/")
+    if lower.ends_with(".hds") {
+        for part in parts {
+            let pl = ascii_lower(part)
+            if pl.ends_with(".pvm") && part.len() > 4u64 {
+                let stem: view str = part[0u64..part.len() - 4u64]
+                return "${stem} · Parallels disk"
+            }
+        }
+    }
+    display_name.clone()
+}
+
+pub fn classify_node(
+    path: str,
+    display_name: str,
+    node_flags: u32,
+    dataless_count: i64,
+    home: str
+) -> diskpulse_blood.models.ClassificationResultDto {
+    let norm = normalized_path(path, home)
+    let rule_path = norm.clone()
+    if norm.starts_with("/Users/") {
+        let parts = norm.split("/")
+        if parts.len() >= 3u64 && parts[2u64] != "Shared" {
+            let prefix_len = 7u64 + parts[2u64].len()
+            let suffix: view str = norm[prefix_len..norm.len()]
+            rule_path = "~${suffix}"
+        }
+    }
+    let rule = match_rule(rule_path)
+    let flags = node_flags | rule.flags
+    if dataless_count > 0 {
+        flags = flags | diskpulse_blood.models.flag_dataless_cloud()
+    }
+    let notes = Vec.new<str>()
+    if !rule.caveat.is_empty() { notes.push(rule.caveat.clone()) }
+    if (flags & diskpulse_blood.models.flag_clone_heavy()) != 0u32 && (rule.flags & diskpulse_blood.models.flag_clone_heavy()) == 0u32 {
+        notes.push(shared_caveat())
+    }
+    if (flags & diskpulse_blood.models.flag_sparse()) != 0u32 && (rule.flags & diskpulse_blood.models.flag_sparse()) == 0u32 {
+        notes.push("Sparse files can allocate fewer blocks than their logical size.")
+    }
+    if (flags & diskpulse_blood.models.flag_hard_linked()) != 0u32 {
+        notes.push("Hard links share storage until the last link is removed.")
+    }
+    if (flags & diskpulse_blood.models.flag_dataless_cloud()) != 0u32 && rule.caveat.is_empty() {
+        notes.push("Dataless cloud files may have no locally allocated blocks.")
+    }
+    if (flags & diskpulse_blood.models.flag_permission_limited()) != 0u32 {
+        notes.push("Some contents could not be measured.")
+    }
+    if (flags & diskpulse_blood.models.flag_snapshot_pinned_risk()) != 0u32 {
+        notes.push("Snapshots may retain blocks after removal.")
+    }
+
+    diskpulse_blood.models.ClassificationResultDto {
+        id: path.clone(),
+        name: friendly_display_name(display_name, rule_path),
+        path: path.clone(),
+        purpose: diskpulse_blood.models.purpose_raw(rule.purpose),
+        software: rule.software,
+        location: location_for(ascii_lower(rule_path)),
+        cleanup: diskpulse_blood.models.cleanup_raw(rule.cleanup),
+        safety_note: rule.note,
+        apfs_caveat: std.text.join(notes, " "),
+        flags: flags,
+        is_remainder: display_name.ends_with(" · other"),
+    }
+}
+
+test "rule classification matches Swift DefaultRulePack" {
+    let docker = classify_node(
+        "/Users/demo/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+        "Docker.raw",
+        0u32,
+        0,
+        "/Users/demo"
+    )
+    assert docker.name == "Docker virtual disk"
+    assert docker.purpose == "Containers & VMs"
+    assert docker.software == "Docker"
+    assert (docker.flags & diskpulse_blood.models.flag_sparse()) != 0u32
+
+    let llm = classify_node(
+        "/Users/demo/.cache/huggingface/hub/models--demo--Llama-3-70B-GGUF",
+        "Local LLM weights",
+        0u32,
+        0,
+        "/Users/demo"
+    )
+    assert llm.purpose == "AI & models"
+    assert llm.software == "Local AI models"
+
+    let xcode = classify_node(
+        "/System/Volumes/Data/Users/demo/Library/Developer/Xcode/DerivedData",
+        "DerivedData",
+        0u32,
+        0,
+        "/Users/demo"
+    )
+    assert xcode.purpose == "Development"
+    assert xcode.software == "Xcode & developer tools"
+    assert (xcode.flags & diskpulse_blood.models.flag_clone_heavy()) != 0u32
+}

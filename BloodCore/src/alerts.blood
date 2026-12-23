@@ -1,0 +1,202 @@
+namespace diskpulse_blood.alerts;
+
+@derive(std.Json)
+pub struct AlertEvalItem {
+    pub path: str
+    pub software: str
+    pub allocated_bytes: i64
+}
+
+@derive(std.Json)
+pub struct AlertTrendSample {
+    pub timestamp_epoch: i64
+    pub used_bytes: i64
+}
+
+fn format_decimal_bytes(bytes: i64) -> str {
+    let neg = bytes < 0
+    let mag: i64 = if neg { -bytes } else { bytes }
+    let sign = if neg { "-" } else { "" }
+    if mag >= 1_000_000_000_000 {
+        let whole = mag / 1_000_000_000_000
+        let frac = ((mag % 1_000_000_000_000) * 10 + 500_000_000_000) / 1_000_000_000_000
+        return "${sign}${whole}.${frac} TB"
+    }
+    if mag >= 1_000_000_000 {
+        let whole = mag / 1_000_000_000
+        let frac = ((mag % 1_000_000_000) * 10 + 500_000_000) / 1_000_000_000
+        return "${sign}${whole}.${frac} GB"
+    }
+    if mag >= 1_000_000 {
+        let whole = mag / 1_000_000
+        let frac = ((mag % 1_000_000) * 10 + 500_000) / 1_000_000
+        return "${sign}${whole}.${frac} MB"
+    }
+    if mag >= 1_000 {
+        let whole = mag / 1_000
+        return "${sign}${whole} KB"
+    }
+    "${sign}${mag} B"
+}
+
+fn observed_for_rule(
+    rule: diskpulse_blood.models.AlertRuleDto,
+    container_ts: i64,
+    container_used: i64,
+    container_free: i64,
+    items: Vec<AlertEvalItem>,
+    trend_samples: Vec<AlertTrendSample>,
+    home: str
+) -> Option<i64> {
+    if rule.kind == "lowFreeSpace" {
+        return .Some(container_free)
+    }
+    if rule.kind == "burnRateSpike" {
+        let cutoff = container_ts - rule.window_seconds
+        let has_first = false
+        let first_ts: i64 = 0
+        let first_used: i64 = 0
+        for s in trend_samples {
+            if s.timestamp_epoch >= cutoff && s.timestamp_epoch < container_ts {
+                if !has_first || s.timestamp_epoch < first_ts {
+                    has_first = true
+                    first_ts = s.timestamp_epoch
+                    first_used = s.used_bytes
+                }
+            }
+        }
+        if !has_first { return .None }
+        return .Some(container_used - first_used)
+    }
+    if rule.kind == "pathBudget" || rule.kind == "softwareBudget" {
+        let m = rule.target_match.trim()
+        if m.is_empty() { return .None }
+        let target = diskpulse_blood.rules.ascii_lower(diskpulse_blood.rules.normalized_path(m, home))
+        let m_lower = diskpulse_blood.rules.ascii_lower(m)
+        let total: i64 = 0
+        for item in items {
+            let matched = false
+            if rule.kind == "softwareBudget" {
+                matched = diskpulse_blood.rules.ascii_lower(item.software) == m_lower
+            } else {
+                let p = diskpulse_blood.rules.ascii_lower(diskpulse_blood.rules.normalized_path(item.path, home))
+                if target == "/" {
+                    matched = p.starts_with("/") || diskpulse_blood.rules.under_one(p, "~")
+                } else if target == "~" {
+                    matched = diskpulse_blood.rules.under_one(p, "~")
+                } else if !target.contains("/") {
+                    matched = p == target || p.ends_with("/${target}")
+                } else {
+                    matched = diskpulse_blood.rules.under_one(p, target)
+                }
+            }
+            if matched {
+                total = total + item.allocated_bytes
+            }
+        }
+        return .Some(total)
+    }
+    .None
+}
+
+pub fn evaluate_alerts(
+    rules: Vec<diskpulse_blood.models.AlertRuleDto>,
+    container_ts: i64,
+    container_used: i64,
+    container_free: i64,
+    items: Vec<AlertEvalItem>,
+    recent_events: Vec<diskpulse_blood.models.AlertEventDto>,
+    trend_samples: Vec<AlertTrendSample>,
+    now_epoch: i64,
+    home: str
+) -> Vec<diskpulse_blood.models.AlertEventDto> {
+    let emitted = Vec.new<diskpulse_blood.models.AlertEventDto>()
+
+    for rule in rules {
+        if !rule.is_enabled { continue }
+        if rule.snoozed_until_epoch > now_epoch { continue }
+        let obs_opt = observed_for_rule(rule, container_ts, container_used, container_free, items, trend_samples, home)
+        let bytes = match obs_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+
+        // Determine latest active state for this rule
+        let has_prev = false
+        let latest_ts: i64 = 0
+        let active = false
+        let cooldown_sec: i64 = if rule.cooldown_minutes > 0 { rule.cooldown_minutes * 60 } else { 0 }
+        let in_cooldown = false
+        for ev in recent_events {
+            if ev.rule_id == rule.id && ev.triggered_at_epoch <= now_epoch {
+                if !has_prev || ev.triggered_at_epoch > latest_ts {
+                    has_prev = true
+                    latest_ts = ev.triggered_at_epoch
+                    active = ev.is_active
+                }
+                if ev.is_active && (now_epoch - ev.triggered_at_epoch) < cooldown_sec {
+                    in_cooldown = true
+                }
+            }
+        }
+
+        let floor = rule.kind == "lowFreeSpace"
+        let threshold = rule.threshold_bytes
+        if active {
+            let margin = threshold / 20 + (if threshold % 20 == 0 { 0 } else { 1 })
+            let recovered = if floor { bytes - threshold >= margin } else { bytes <= threshold - margin }
+            if !recovered { continue }
+        } else {
+            let tripped = if floor { bytes < threshold } else { bytes > threshold }
+            if !tripped || in_cooldown { continue }
+        }
+
+        let value = format_decimal_bytes(bytes)
+        let limit = format_decimal_bytes(threshold)
+        let win_txt = if rule.kind == "burnRateSpike" { " in ${rule.window_label}" } else { "" }
+        let verb = if active { "Recovered" } else { "Triggered" }
+        emitted.push(diskpulse_blood.models.AlertEventDto {
+            rule_id: rule.id.clone(),
+            triggered_at_epoch: now_epoch,
+            title: rule.title.clone(),
+            detail: "${verb} at ${value}${win_txt} (threshold ${limit}).",
+            observed_bytes: bytes,
+            is_active: !active,
+            threshold_bytes: threshold,
+        })
+    }
+
+    emitted
+}
+
+test "alert engine triggers and enforces 5 percent hysteresis" {
+    let rules = Vec.new<diskpulse_blood.models.AlertRuleDto>()
+    rules.push(diskpulse_blood.models.AlertRuleDto {
+        id: "free",
+        title: "Low free space",
+        kind: "lowFreeSpace",
+        threshold_bytes: 100_000_000_000,
+        window_seconds: 0,
+        window_label: "",
+        target_match: "",
+        is_enabled: true,
+        cooldown_minutes: 30,
+        snoozed_until_epoch: 0,
+    })
+    let items = Vec.new<AlertEvalItem>()
+    let recent = Vec.new<diskpulse_blood.models.AlertEventDto>()
+    let trends = Vec.new<AlertTrendSample>()
+
+    let fired = evaluate_alerts(rules, 1000, 910_000_000_000, 90_000_000_000, items, recent, trends, 1000, "/Users/demo")
+    assert fired.len() == 1u64
+    assert fired[0u64].is_active
+
+    // At 104 GB free (< 105 GB hysteresis), must NOT recover yet
+    let still_active = evaluate_alerts(rules, 2000, 896_000_000_000, 104_000_000_000, items, fired, trends, 2000, "/Users/demo")
+    assert still_active.is_empty()
+
+    // At 105 GB free (>= 105 GB), must recover
+    let recovered = evaluate_alerts(rules, 3000, 895_000_000_000, 105_000_000_000, items, fired, trends, 3000, "/Users/demo")
+    assert recovered.len() == 1u64
+    assert !recovered[0u64].is_active
+}

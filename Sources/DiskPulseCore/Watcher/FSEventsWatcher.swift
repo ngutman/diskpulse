@@ -4,7 +4,11 @@ import Foundation
 public enum BurstCoalescer {
     /// Prefer the most specific qualifying ancestor. Unrelated changes stay separate.
     public static func coalesce(
-        _ paths: [String], threshold: Int = 40, maxDepth: Int = 4, watchedRoots: [String] = []
+        _ paths: [String],
+        threshold: Int = 40,
+        maxDepth: Int = 4,
+        watchedRoots: [String] = [],
+        preserveProtectedBoundaryDescendants: Bool = false
     ) -> [String] {
         var remaining = Set(paths.filter { !$0.isEmpty }.map(trim))
         let roots = Set(watchedRoots.map(trim))
@@ -35,15 +39,21 @@ public enum BurstCoalescer {
                 }
             }
         }
-        // An explicit ancestor event already covers every descendant.
+        // An explicit ancestor event covers every descendant, EXCEPT protected
+        // mega-parent boundaries (~, ~/Library, /System/Volumes/Data, etc.) when
+        // preserveProtectedBoundaryDescendants is set, because DiskPulse scans
+        // those boundaries shallowly (direct files only) and does not recurse into children.
         var result: [String] = []
         var covered = Set<String>()
         for path in remaining.union(collapsed).sorted() {
             var ancestor = path[...]
-            var redundant = covered.contains("/")
+            var redundant = covered.contains("/") && !preserveProtectedBoundaryDescendants
             while !redundant, let separator = ancestor.lastIndex(of: "/") {
                 ancestor = ancestor[..<separator]
-                redundant = covered.contains(String(ancestor))
+                let candidate = String(ancestor)
+                if covered.contains(candidate) && !(preserveProtectedBoundaryDescendants && isProtectedBoundary(candidate)) {
+                    redundant = true
+                }
             }
             if !redundant {
                 result.append(path)
@@ -132,7 +142,7 @@ private final class EventSink: @unchecked Sendable {
     func flush() {
         guard active, rawCount > 0 else { return }
         let batch = FileSystemBatchEvent(
-            affectedRoots: BurstCoalescer.coalesce(Array(paths), watchedRoots: roots),
+            affectedRoots: BurstCoalescer.coalesce(Array(paths), watchedRoots: roots, preserveProtectedBoundaryDescendants: true),
             requiresFullRescan: rescan, lastEventId: lastID, rawEventCount: rawCount
         )
         pending = nil

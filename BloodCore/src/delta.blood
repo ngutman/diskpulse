@@ -1,0 +1,128 @@
+namespace diskpulse_blood.delta;
+
+fn abs_i64(x: i64) -> i64 {
+    if x < 0 { -x } else { x }
+}
+
+pub fn compute_deltas(
+    current: Vec<diskpulse_blood.models.DeltaInputItem>,
+    baseline: Vec<diskpulse_blood.models.DeltaBaselineEntry>,
+    has_omitted: bool,
+    omitted_bytes: i64,
+    permission_limited_paths: Vec<str>,
+    home: str,
+    include_unchanged: bool
+) -> Vec<diskpulse_blood.models.DeltaOutputEntry> {
+    let missing = Map.new<str, i64>()
+    let baseline_empty = baseline.is_empty()
+    for b in baseline {
+        missing.insert(b.id.clone(), b.bytes)
+    }
+
+    let outside: i64 = 0
+    let result = Vec.new<diskpulse_blood.models.DeltaOutputEntry>()
+
+    for item in current {
+        let recorded = missing.remove(item.id)
+        let prev: i64 = match recorded {
+            .Some(v) => v,
+            .None => {
+                if has_omitted {
+                    outside = outside + item.allocated_bytes
+                    item.allocated_bytes
+                } else if baseline_empty {
+                    item.allocated_bytes
+                } else {
+                    0
+                }
+            }
+        }
+        let d = item.allocated_bytes - prev
+        if include_unchanged || d != 0 {
+            result.push(diskpulse_blood.models.DeltaOutputEntry {
+                id: item.id.clone(),
+                delta_bytes: d,
+                previous_bytes: prev,
+                is_missing: false,
+                became_restricted: false,
+            })
+        }
+    }
+
+    if has_omitted && outside != omitted_bytes {
+        result.push(diskpulse_blood.models.DeltaOutputEntry {
+            id: "history:outside-baseline",
+            delta_bytes: outside - omitted_bytes,
+            previous_bytes: omitted_bytes,
+            is_missing: false,
+            became_restricted: false,
+        })
+    }
+
+    let limited_norm = Vec.new<str>()
+    for lp in permission_limited_paths {
+        limited_norm.push(diskpulse_blood.rules.ascii_lower(diskpulse_blood.rules.normalized_path(lp, home)))
+    }
+
+    missing.for_each { k, prev =>
+        if prev != 0 {
+            let norm_id = diskpulse_blood.rules.ascii_lower(diskpulse_blood.rules.normalized_path(k, home))
+            let restricted = false
+            for lim in limited_norm {
+                if norm_id == lim
+                    || diskpulse_blood.rules.under_one(norm_id, lim)
+                    || diskpulse_blood.rules.under_one(lim, norm_id) {
+                    restricted = true
+                    break
+                }
+            }
+            result.push(diskpulse_blood.models.DeltaOutputEntry {
+                id: k.clone(),
+                delta_bytes: -prev,
+                previous_bytes: prev,
+                is_missing: true,
+                became_restricted: restricted,
+            })
+        }
+    }
+
+    result.sort_by { a, b =>
+        let ma = abs_i64(a.delta_bytes)
+        let mb = abs_i64(b.delta_bytes)
+        if ma == mb {
+            if a.id < b.id {
+                std.Ordering.Less
+            } else if a.id > b.id {
+                std.Ordering.Greater
+            } else {
+                std.Ordering.Equal
+            }
+        } else if ma > mb {
+            std.Ordering.Less
+        } else {
+            std.Ordering.Greater
+        }
+    }
+
+    result
+}
+
+test "delta engine computes growth, disappearance and sorting" {
+    let cur = Vec.new<diskpulse_blood.models.DeltaInputItem>()
+    cur.push(diskpulse_blood.models.DeltaInputItem { id: "~/a", allocated_bytes: 500 })
+    cur.push(diskpulse_blood.models.DeltaInputItem { id: "~/b", allocated_bytes: 200 })
+
+    let base = Vec.new<diskpulse_blood.models.DeltaBaselineEntry>()
+    base.push(diskpulse_blood.models.DeltaBaselineEntry { id: "~/a", bytes: 100 })
+    base.push(diskpulse_blood.models.DeltaBaselineEntry { id: "~/b", bytes: 200 })
+    base.push(diskpulse_blood.models.DeltaBaselineEntry { id: "~/gone", bytes: 900 })
+
+    let lim = Vec.new<str>()
+    let out = compute_deltas(cur, base, false, 0, lim, "/Users/demo", false)
+    assert out.len() == 2u64
+    assert out[0u64].id == "~/gone"
+    assert out[0u64].delta_bytes == -900
+    assert out[0u64].is_missing
+    assert out[1u64].id == "~/a"
+    assert out[1u64].delta_bytes == 400
+}

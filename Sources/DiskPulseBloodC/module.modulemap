@@ -1,0 +1,4 @@
+module DiskPulseBloodC {
+    header "diskpulse_blood.h"
+    export *
+}
