@@ -211,7 +211,9 @@ struct MenuBarPopoverView: View {
                         Capsule().fill(t.category(entry.item.purpose)).frame(width: 5, height: 23)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(entry.item.name).font(.system(size: 12.5, weight: .semibold))
-                            Text(ByteFormatting.decimalString(entry.item.allocatedBytes) + " · " + entry.item.software)
+                            Text(entry.isAbsentFromLatestScan
+                                 ? "Not in latest scan"
+                                 : ByteFormatting.decimalString(entry.item.allocatedBytes) + " · " + entry.item.software)
                                 .font(.system(size: 11)).foregroundStyle(t.sub)
                         }.lineLimit(1)
                         Spacer()

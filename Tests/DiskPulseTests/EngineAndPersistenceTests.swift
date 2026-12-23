@@ -129,6 +129,9 @@ final class EngineAndPersistenceTests: XCTestCase {
         let changes = DeltaEngine.computeDeltas(current: [a, b], baseline: [a.id: 100, "/gone": 50], window: .h2)
         XCTAssertEqual(changes.map(\.deltaBytes), [-50, 20, 20])
         XCTAssertEqual(changes.first?.item.allocatedBytes, 0)
+        XCTAssertEqual(changes.first?.isAbsentFromLatestScan, true)
+        XCTAssertEqual(changes.first?.item.software, "Not in latest scan")
+        XCTAssertEqual(changes.dropFirst().allSatisfy { !$0.isAbsentFromLatestScan }, true)
         XCTAssertTrue(DeltaEngine.computeDeltas(current: items, baseline: [:], window: .h2).allSatisfy { $0.deltaBytes == 0 })
         let filters = [ExploreFilter(dimension: .purpose, value: PurposeCategory.development.rawValue),
                        ExploreFilter(dimension: .software, value: a.software),

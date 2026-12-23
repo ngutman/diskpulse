@@ -31,7 +31,10 @@ struct WhatChangedView: View {
                             } else {
                                 ForEach(movers) { entry in
                                     Button { model.selectedMover = entry.id } label: {
-                                        StorageRow(title: entry.item.name, subtitle: entry.item.software + " · " + entry.item.cleanup.rawValue,
+                                        StorageRow(title: entry.item.name,
+                                            subtitle: entry.isAbsentFromLatestScan
+                                                ? "Not in latest scan"
+                                                : entry.item.software + " · " + entry.item.cleanup.rawValue,
                                             category: entry.item.purpose, bytes: entry.item.allocatedBytes,
                                             delta: entry.deltaBytes, selected: selected?.id == entry.id)
                                     }.buttonStyle(.plain)
