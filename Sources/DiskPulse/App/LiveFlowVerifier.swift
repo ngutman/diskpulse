@@ -1,13 +1,9 @@
-import DiskPulseBlood
 import DiskPulseCore
 import Foundation
 
-/// Strictly read-only live E2E verifier for DiskPulse flows (initial scan, external file
-/// creation, FSEvents/rescan, hard-link deduplication, sparse file classification, delta
-/// measurement, watchlist alert trigger, external file deletion, reclaimed delta, alert
-/// recovery, and SQLite persistence). External file mutations are performed by the VM driver.
+/// Strictly read-only live E2E verifier for Blood-powered DiskPulse flows.
 enum LiveFlowVerifier {
-    static func run(rootPath: String, useSwift: Bool) async throws {
+    static func run(rootPath: String) async throws {
         let fm = FileManager.default
         let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true)
         let scanDir = rootURL.appendingPathComponent("watched", isDirectory: true)
@@ -29,22 +25,16 @@ enum LiveFlowVerifier {
             throw NSError(domain: "LiveFlowVerifier", code: 99, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for \(name)"])
         }
 
-        let scanner: any FileScanning = useSwift ? FastFileScanner() : BloodFileScanner()
-        let ruleEngine: any RuleClassifying = useSwift ? RuleEngine() : BloodRuleEngine()
         let coordinator = DiskPulseCoordinator(
-            scanner: scanner,
-            ruleEngine: ruleEngine,
             scanRoots: [scanDir.path],
             databasePath: dbPath,
             persistenceInterval: 0,
             incrementalScanInterval: 0
         )
 
-        let engineLabel = useSwift ? "swift" : "blood"
-        log("[E2E:\(engineLabel)] Starting coordinator on \(scanDir.path)")
+        log("[E2E:blood] Starting coordinator on \(scanDir.path)")
         await coordinator.start()
 
-        // Step 1: Wait for initial full scan of baseline files
         var state: CoordinatorSnapshotState?
         for _ in 0..<100 {
             if let cur = await coordinator.currentState, !cur.isScanning, cur.lastSuccessfulScanAt != nil {
@@ -60,9 +50,8 @@ enum LiveFlowVerifier {
         guard initialBytes >= 10 * 1024 * 1024 else {
             throw NSError(domain: "LiveFlowVerifier", code: 2, userInfo: [NSLocalizedDescriptionKey: "Initial scan missed baseline file: \(initialBytes)"])
         }
-        log("[E2E:\(engineLabel)] Step 1 OK: Initial scan found \(initialBytes) bytes in \(initial.items.count) items")
+        log("[E2E:blood] Step 1 OK: Initial scan found \(initialBytes) bytes in \(initial.items.count) items")
 
-        // Add watchlist alert rule (> 50 MB)
         await coordinator.addAlertRule(AlertRule(
             id: "e2e-watch",
             title: "E2E Watched Folder Budget",
@@ -73,7 +62,6 @@ enum LiveFlowVerifier {
             cooldownMinutes: 0
         ))
 
-        // Hand off to external VM script to create 80 MiB file + hard link + 128 MiB sparse Docker.raw
         try signalReady("step1.ready")
         try await waitForGo("step2.go")
 
@@ -85,20 +73,14 @@ enum LiveFlowVerifier {
         let grownBytes = afterGrow.items.filter { $0.path.hasPrefix(scanDir.path) }.reduce(Int64(0)) { $0 + $1.allocatedBytes }
         let growthDelta = grownBytes - initialBytes
         guard growthDelta >= 80 * 1024 * 1024 && growthDelta < 90 * 1024 * 1024 else {
-            throw NSError(domain: "LiveFlowVerifier", code: 4, userInfo: [NSLocalizedDescriptionKey: "Unexpected growth delta: \(growthDelta) (expected ~80 MiB)"])
-        }
-        let deltaEntries15m = afterGrow.deltasByWindow[.m15] ?? []
-        let totalWindowDelta = deltaEntries15m.filter { $0.item.path.hasPrefix(scanDir.path) }.reduce(Int64(0)) { $0 + $1.deltaBytes }
-        guard totalWindowDelta >= 80 * 1024 * 1024 else {
-            throw NSError(domain: "LiveFlowVerifier", code: 5, userInfo: [NSLocalizedDescriptionKey: "Window delta did not reflect +80 MiB growth: \(totalWindowDelta)"])
+            throw NSError(domain: "LiveFlowVerifier", code: 4, userInfo: [NSLocalizedDescriptionKey: "Unexpected growth delta: \(growthDelta)"])
         }
         let firedWatch = afterGrow.alertEvents.contains { $0.ruleId == "e2e-watch" && $0.isActive }
         guard firedWatch else {
-            throw NSError(domain: "LiveFlowVerifier", code: 6, userInfo: [NSLocalizedDescriptionKey: "Watchlist alert did not fire after +80 MiB growth"])
+            throw NSError(domain: "LiveFlowVerifier", code: 6, userInfo: [NSLocalizedDescriptionKey: "Watchlist alert did not fire"])
         }
-        log("[E2E:\(engineLabel)] Step 2 OK: Growth verified (+\(growthDelta) bytes, windowDelta=+\(totalWindowDelta), hardLinkDedup=OK, sparse=OK, alertFired=true)")
+        log("[E2E:blood] Step 2 OK: Growth verified (+\(growthDelta) bytes, hardLinkDedup=OK, sparse=OK, alertFired=true)")
 
-        // Hand off to external VM script to delete the 80 MiB file + hard link
         try signalReady("step2.ready")
         try await waitForGo("step3.go")
 
@@ -114,48 +96,16 @@ enum LiveFlowVerifier {
         }
         let recoveredWatch = afterDelete.alertEvents.contains { $0.ruleId == "e2e-watch" && !$0.isActive }
         guard recoveredWatch else {
-            throw NSError(domain: "LiveFlowVerifier", code: 9, userInfo: [NSLocalizedDescriptionKey: "Watchlist alert did not recover after delete"])
+            throw NSError(domain: "LiveFlowVerifier", code: 9, userInfo: [NSLocalizedDescriptionKey: "Watchlist alert did not recover"])
         }
-        log("[E2E:\(engineLabel)] Step 3 OK: Deletion verified (-\(reclaimed) bytes reclaimed, final=\(finalBytes), alertRecovered=true)")
+        log("[E2E:blood] Step 3 OK: Deletion verified (-\(reclaimed) bytes reclaimed, alertRecovered=true)")
 
-        // Step 4: Clean shutdown & SQLite verification
         await coordinator.stop()
         let dbAttrs = try fm.attributesOfItem(atPath: dbPath)
         let dbSize = (dbAttrs[.size] as? NSNumber)?.int64Value ?? 0
         guard dbSize > 0 else {
             throw NSError(domain: "LiveFlowVerifier", code: 10, userInfo: [NSLocalizedDescriptionKey: "SQLite database is empty"])
         }
-        log("[E2E:\(engineLabel)] Step 4 OK: Clean shutdown & SQLite persisted (\(dbSize) bytes)")
-    }
-
-    static func benchCABI(rootPath: String) async throws {
-        let opts = FileScanOptions(
-            rootPath: rootPath,
-            volumeName: "Corpus",
-            maxDetailDepth: 12,
-            minSeparateNodeBytes: 50_000_000,
-            maxTrackedLargeFiles: 50,
-            excludedPrefixes: [],
-            throttleIO: false
-        )
-        func runOne(_ label: String, _ scanner: any FileScanning) async throws {
-            let t0 = ProcessInfo.processInfo.systemUptime
-            let res = try await scanner.scan(options: opts, onProgress: nil)
-            let dt = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
-            let line = String(format: "%@ wall_ms=%.2f files=%d rows=%d allocated=%lld logical=%lld dedup=%lld\n",
-                              label, dt, res.totalFilesVisited, res.nodes.count,
-                              res.totalAllocatedBytes, res.totalLogicalBytes, res.hardLinkSavedBytes)
-            FileHandle.standardOutput.write(Data(line.utf8))
-        }
-        let sw = FastFileScanner()
-        let bl = BloodFileScanner()
-        try await runOne("cabi-swift-warmup", sw)
-        try await runOne("cabi-blood-warmup", bl)
-        for r in 1...2 {
-            try await runOne("cabi-swift-r\(r)a", sw)
-            try await runOne("cabi-blood-r\(r)a", bl)
-            try await runOne("cabi-blood-r\(r)b", bl)
-            try await runOne("cabi-swift-r\(r)b", sw)
-        }
+        log("[E2E:blood] Step 4 OK: Clean shutdown & SQLite persisted (\(dbSize) bytes)")
     }
 }

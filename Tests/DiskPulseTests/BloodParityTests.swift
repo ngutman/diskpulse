@@ -1,15 +1,14 @@
 import XCTest
 @testable import DiskPulseCore
-import DiskPulseBlood
 
-final class BloodParityTests: XCTestCase {
+final class BloodCoreTests: XCTestCase {
     func testBloodCoreVersion() {
         XCTAssertEqual(BloodRuntime.coreVersion, 1)
     }
 
-    func testBloodScannerMatchesSwiftScannerOnTempTree() async throws {
+    func testBloodScannerDeduplicatesHardLinksAndMeasuresAllocations() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dp-blood-parity-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("dp-blood-core-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
@@ -35,67 +34,59 @@ final class BloodParityTests: XCTestCase {
             throttleIO: false
         )
 
-        let swiftSummary = try await FastFileScanner().scan(options: opts, onProgress: nil)
-        let bloodSummary = try await BloodFileScanner().scan(options: opts, onProgress: nil)
+        let summary = try await FastFileScanner().scan(options: opts, onProgress: nil)
 
-        XCTAssertEqual(bloodSummary.totalFilesVisited, swiftSummary.totalFilesVisited)
-        XCTAssertEqual(bloodSummary.totalAllocatedBytes, swiftSummary.totalAllocatedBytes)
-        XCTAssertEqual(bloodSummary.totalLogicalBytes, swiftSummary.totalLogicalBytes)
-        XCTAssertEqual(bloodSummary.hardLinkSavedBytes, swiftSummary.hardLinkSavedBytes)
-        XCTAssertEqual(bloodSummary.datalessFileCount, swiftSummary.datalessFileCount)
+        XCTAssertEqual(summary.totalFilesVisited, 3)
+        XCTAssertEqual(summary.totalLogicalBytes, 65_536 + 131_072 + 65_536)
+        XCTAssertEqual(summary.hardLinkSavedBytes, 65_536)
+        XCTAssertEqual(summary.totalAllocatedBytes, 65_536 + 131_072)
+        XCTAssertEqual(summary.datalessFileCount, 0)
     }
 
-    func testBloodRuleEngineMatchesSwiftRuleEngine() {
-        let home = "/Users/demo"
-        let swiftEngine = RuleEngine(homeDirectory: home, enableGitContentInspection: false)
-        let bloodEngine = BloodRuleEngine(homeDirectory: home, enableGitContentInspection: false)
-
-        let paths: [(String, String)] = [
-            ("/Users/demo/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw", "Docker.raw"),
-            ("/Users/demo/Library/Developer/Xcode/DerivedData", "DerivedData"),
-            ("/Users/demo/.cache/huggingface/hub/models--demo--Llama-3-70B-GGUF", "Local LLM weights"),
-            ("/Users/demo/Pictures/Photos Library.photoslibrary", "Photos Library.photoslibrary"),
-            ("/Users/demo/Library/pnpm/store", "store"),
-            ("/Users/demo/projects/web-app", "web-app"),
-            ("/opt/homebrew/Cellar", "Cellar"),
-            ("/private/var/db", "db"),
-            ("/Users/demo/Documents/report.pdf", "report.pdf")
+    func testBloodRuleEngineBatchClassification() {
+        let engine = RuleEngine(homeDirectory: "/Users/demo", enableGitContentInspection: false)
+        let nodes: [ScannedNode] = [
+            ScannedNode(path: "/Users/demo/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw", displayName: "Docker.raw", allocatedBytes: 10_000_000, logicalBytes: 10_000_000, fileCount: 1, isDirectory: false),
+            ScannedNode(path: "/Users/demo/Library/Developer/Xcode/DerivedData", displayName: "DerivedData", allocatedBytes: 10_000_000, logicalBytes: 10_000_000, fileCount: 1, isDirectory: true),
+            ScannedNode(path: "/Users/demo/.cache/huggingface/hub/models--demo--Llama-3-70B-GGUF", displayName: "Local LLM weights", allocatedBytes: 10_000_000, logicalBytes: 10_000_000, fileCount: 1, isDirectory: true)
         ]
 
-        for (path, display) in paths {
-            let node = ScannedNode(
-                path: path,
-                displayName: display,
-                allocatedBytes: 10_000_000,
-                logicalBytes: 10_000_000,
-                fileCount: 1,
-                isDirectory: !display.contains(".")
-            )
-            let sw = swiftEngine.classify(node: node)
-            let bl = bloodEngine.classify(node: node)
-            XCTAssertEqual(bl.purpose, sw.purpose, "purpose mismatch for \(path)")
-            XCTAssertEqual(bl.software, sw.software, "software mismatch for \(path)")
-            XCTAssertEqual(bl.location, sw.location, "location mismatch for \(path)")
-            XCTAssertEqual(bl.cleanup, sw.cleanup, "cleanup mismatch for \(path)")
-            XCTAssertEqual(bl.name, sw.name, "name mismatch for \(path)")
-            XCTAssertEqual(bl.flags, sw.flags, "flags mismatch for \(path)")
-        }
+        let batch = engine.classifyBatch(nodes)
+        XCTAssertEqual(batch.count, 3)
+        XCTAssertEqual(batch[0].software, "Docker")
+        XCTAssertEqual(batch[0].purpose, .containersAndVMs)
+        XCTAssertTrue(batch[0].flags.contains(.sparse))
+        XCTAssertEqual(batch[1].software, "Xcode & developer tools")
+        XCTAssertEqual(batch[1].purpose, .development)
+        XCTAssertEqual(batch[2].software, "Local AI models")
+        XCTAssertEqual(batch[2].purpose, .aiAndModels)
     }
 
-    func testBloodDeltaEngineMatchesSwiftDeltaEngine() throws {
-        let now = Date()
-        let items = DiskPulseFixtures.items(now: now)
-        let baseline: [String: Int64] = Dictionary(uniqueKeysWithValues: items.enumerated().map { idx, item in
-            (item.id, idx % 2 == 0 ? item.allocatedBytes - 1_000_000 : item.allocatedBytes + 500_000)
-        })
-        let swiftDeltas = DeltaEngine.computeDeltas(current: items, baseline: baseline, window: .h2, includeUnchanged: false)
-        let bloodDeltas = try BloodDeltaAlertBridge.computeDeltas(current: items, baseline: baseline, includeUnchanged: false)
+    func testShallowDirectFilesOnlyNeverRecursesIntoSubdirectories() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dp-blood-shallow-\(UUID().uuidString)", isDirectory: true)
+        let nested = root.appendingPathComponent("Library/DeepFolder", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
 
-        XCTAssertEqual(bloodDeltas.count, swiftDeltas.count)
-        for (bl, sw) in zip(bloodDeltas, swiftDeltas) {
-            XCTAssertEqual(bl.id, sw.id)
-            XCTAssertEqual(bl.delta_bytes, sw.deltaBytes)
-            XCTAssertEqual(bl.previous_bytes, sw.previousBytes)
-        }
+        try Data(repeating: 0x11, count: 4_096).write(to: root.appendingPathComponent("direct.txt"))
+        try Data(repeating: 0x22, count: 1_048_576).write(to: nested.appendingPathComponent("huge-nested.bin"))
+
+        var opts = FileScanOptions(
+            rootPath: root.path,
+            volumeName: "Data",
+            maxDetailDepth: 4,
+            minSeparateNodeBytes: 50_000_000,
+            excludedPrefixes: [],
+            throttleIO: false
+        )
+        opts.shallowDirectFilesOnly = true
+        opts.parallelize = false
+
+        let summary = try await FastFileScanner().scan(options: opts)
+        XCTAssertEqual(summary.totalFilesVisited, 1, "shallow scan must not recurse into subdirectories")
+        XCTAssertLessThan(summary.totalAllocatedBytes, 100_000, "nested 1 MiB file must not be double-counted")
+        XCTAssertFalse(summary.nodes.contains { $0.displayName.hasPrefix("Data") },
+                       "subtree scan must use folder basename, not volume name 'Data · other'")
     }
 }

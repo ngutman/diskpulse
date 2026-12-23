@@ -68,6 +68,7 @@ pub struct ProbeFileResult {
     pub allocated_bytes: i64
     pub logical_bytes: i64
     pub modified_epoch_sec: i64
+    pub modified_epoch_nsec: i64
     pub has_modified: bool
 }
 
@@ -169,7 +170,7 @@ pub fn dp_blood_probe_files_json(req_json: [u8], mut out_len: u64) -> u64 {
         for entry in req.entries {
             let st = diskpulse_blood.scanner.DarwinStat {
                 status: -1, dev: 0, ino: 0u64, nlink: 0u32, flags: 0u32,
-                allocated_bytes: 0, logical_bytes: 0, mtime_sec: 0,
+                allocated_bytes: 0, logical_bytes: 0, mtime_sec: 0, mtime_nsec: 0,
                 is_dir: 0, is_reg: 0, is_dataless: 0, _pad: 0,
             }
             let ok = false
@@ -191,6 +192,7 @@ pub fn dp_blood_probe_files_json(req_json: [u8], mut out_len: u64) -> u64 {
                         allocated_bytes: st.allocated_bytes,
                         logical_bytes: st.logical_bytes,
                         modified_epoch_sec: st.mtime_sec,
+                        modified_epoch_nsec: st.mtime_nsec,
                         has_modified: st.mtime_sec > 0,
                     })
                 }

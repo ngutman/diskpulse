@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
@@ -122,9 +123,39 @@ int32_t dp_darwin_lstat(const char *path, dp_darwin_stat_t *out_stat) {
     memset(out_stat, 0, sizeof(*out_stat));
     struct stat st;
     int rc;
+#ifdef O_NOFOLLOW_ANY
+    // Resolve /var -> /private/var and /tmp -> /private/tmp symlinks, then reject any user symlink component.
+    char resolved[4096];
+    const char *check_path = path;
+    if (strncmp(path, "/var/", 5) == 0 && strlen(path) + 8 < sizeof(resolved)) {
+        snprintf(resolved, sizeof(resolved), "/private%s", path);
+        check_path = resolved;
+    } else if (strncmp(path, "/tmp/", 5) == 0 && strlen(path) + 8 < sizeof(resolved)) {
+        snprintf(resolved, sizeof(resolved), "/private%s", path);
+        check_path = resolved;
+    }
+    int fd;
+    do {
+        fd = open(check_path, O_EVTONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd >= 0) {
+        do {
+            rc = fstat(fd, &st);
+        } while (rc < 0 && errno == EINTR);
+        close(fd);
+    } else if (errno == ELOOP) {
+        out_stat->status = ELOOP;
+        return -1;
+    } else {
+        do {
+            rc = lstat(path, &st);
+        } while (rc < 0 && errno == EINTR);
+    }
+#else
     do {
         rc = lstat(path, &st);
     } while (rc < 0 && errno == EINTR);
+#endif
     if (rc < 0) {
         out_stat->status = errno;
         return -1;
@@ -137,6 +168,7 @@ int32_t dp_darwin_lstat(const char *path, dp_darwin_stat_t *out_stat) {
     out_stat->allocated_bytes = (int64_t)st.st_blocks * 512;
     out_stat->logical_bytes = (int64_t)st.st_size;
     out_stat->mtime_sec = (int64_t)st.st_mtimespec.tv_sec;
+    out_stat->mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
     out_stat->is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
     out_stat->is_reg = S_ISREG(st.st_mode) ? 1 : 0;
     out_stat->is_dataless = (st.st_flags & SF_DATALESS) ? 1 : 0;

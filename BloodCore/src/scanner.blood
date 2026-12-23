@@ -10,6 +10,7 @@ pub struct DarwinStat {
     pub allocated_bytes: i64
     pub logical_bytes: i64
     pub mtime_sec: i64
+    pub mtime_nsec: i64
     pub is_dir: i32
     pub is_reg: i32
     pub is_dataless: i32
@@ -122,6 +123,47 @@ fn is_opaque_package(name: str) -> bool {
         || lower.ends_with(".sparsebundle")
 }
 
+fn is_cloud_path(path: str) -> bool {
+    let lower = diskpulse_blood.rules.ascii_lower(path)
+    lower.contains("/cloudstorage") || lower.contains("/mobile documents")
+}
+
+fn is_cleanup_folder(path: str) -> bool {
+    let lower = diskpulse_blood.rules.ascii_lower(path)
+    lower.ends_with("/downloads")
+        || lower.ends_with("/library/caches/homebrew/downloads")
+        || lower.ends_with("/logs/build")
+}
+
+fn is_cleanup_file(folder_path: str, file_name: str) -> bool {
+    let fl = diskpulse_blood.rules.ascii_lower(folder_path)
+    let nl = diskpulse_blood.rules.ascii_lower(file_name)
+    if nl.starts_with(".") { return false }
+    if fl.ends_with("/downloads") {
+        return nl.ends_with(".dmg") || nl.ends_with(".pkg") || nl.ends_with(".mpkg")
+            || nl.ends_with(".iso") || nl.ends_with(".zip") || nl.ends_with(".tar.gz")
+            || nl.ends_with(".tgz") || nl.ends_with(".xip") || nl.ends_with(".bottle.tar.gz")
+    }
+    if fl.ends_with("/logs/build") {
+        return nl.ends_with(".xcactivitylog")
+    }
+    false
+}
+
+fn base_name(path: str, fallback: str) -> str {
+    if path == "/" || path == "/System/Volumes/Data" || path == "/nix" {
+        return fallback.clone()
+    }
+    let parts = path.split("/")
+    let i = parts.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if !parts[i].is_empty() {
+            return parts[i].clone()
+        }
+    }
+    fallback.clone()
+}
 fn is_likely_fda_path(path: str) -> bool {
     let lower = diskpulse_blood.rules.ascii_lower(path)
     lower.contains("/library/mail")
@@ -290,6 +332,7 @@ fn walk_dir(
     let prefix = if path == "/" { "/" } else { "${path}/" }
     let opaque = depth > 0 && is_opaque_package(name)
     let detail = !opaque && depth < state.max_detail_depth
+    let cleanup_dir = is_cleanup_folder(path)
     let first_node_count = state.nodes.len()
 
     let total = empty_totals()
@@ -350,9 +393,36 @@ fn walk_dir(
                     total.dataless_count = total.dataless_count + 1
                     total.dataless_logical = total.dataless_logical + e.logical_bytes
                     total.flags = total.flags | diskpulse_blood.models.flag_dataless_cloud()
-                    remainder.dataless_count = remainder.dataless_count + 1
-                    remainder.dataless_logical = remainder.dataless_logical + e.logical_bytes
-                    remainder.flags = remainder.flags | diskpulse_blood.models.flag_dataless_cloud()
+                    if detail && state.min_separate_node_bytes == 0 {
+                        let ename_opt = copy_entry_name(mut state, i)
+                        match ename_opt {
+                            .Some(entry_name) => {
+                                state.nodes.push(diskpulse_blood.models.ScannedNodeDto {
+                                    path: "${prefix}${entry_name}",
+                                    display_name: entry_name,
+                                    allocated_bytes: 0,
+                                    logical_bytes: e.logical_bytes,
+                                    file_count: 1,
+                                    is_directory: false,
+                                    modified_epoch_sec: e.mtime_sec,
+                                    has_modified: e.mtime_sec > 0,
+                                    flags: diskpulse_blood.models.flag_dataless_cloud(),
+                                    volume_name: state.volume_name.clone(),
+                                    dataless_placeholder_count: 1,
+                                    dataless_logical_bytes: e.logical_bytes,
+                                })
+                            },
+                            .None => {
+                                remainder.dataless_count = remainder.dataless_count + 1
+                                remainder.dataless_logical = remainder.dataless_logical + e.logical_bytes
+                                remainder.flags = remainder.flags | diskpulse_blood.models.flag_dataless_cloud()
+                            },
+                        }
+                    } else {
+                        remainder.dataless_count = remainder.dataless_count + 1
+                        remainder.dataless_logical = remainder.dataless_logical + e.logical_bytes
+                        remainder.flags = remainder.flags | diskpulse_blood.models.flag_dataless_cloud()
+                    }
                     i = i + 1
                     continue
                 }
@@ -378,7 +448,7 @@ fn walk_dir(
                 }
                 let should_track = state.max_tracked_large_files > 0 && mutable && charged_alloc > large_cutoff && !is_hard_linked
 
-                if state.has_exclusions || emit_separate || should_track {
+                if state.has_exclusions || emit_separate || should_track || (cleanup_dir && !is_hard_linked && charged_alloc > 0) {
                     let ename_opt = copy_entry_name(mut state, i)
                     let entry_name = match ename_opt {
                         .Some(s) => s,
@@ -404,7 +474,8 @@ fn walk_dir(
                     total.logical = total.logical + logical
                     total.flags = total.flags | fflags
 
-                    let emit_now = detail && (charged_alloc >= state.min_separate_node_bytes || depth == 0)
+                    let cleanup_emit = cleanup_dir && !is_hard_linked && charged_alloc > 0 && is_cleanup_file(path, entry_name)
+                    let emit_now = (detail && (charged_alloc >= state.min_separate_node_bytes || depth == 0)) || cleanup_emit
                     let track_now = should_track && charged_alloc > large_cutoff
 
                     if emit_now || track_now {
@@ -524,7 +595,7 @@ fn walk_dir(
     let should_emit = if depth == 0 {
         emit_totals.files > 0 || emit_totals.dataless_count > 0 || !has_rows
     } else if detail {
-        emit_totals.allocated >= state.min_separate_node_bytes || (has_rows && emit_totals.files > 0)
+        (emit_totals.files > 0 || emit_totals.dataless_count > 0) && (emit_totals.allocated >= state.min_separate_node_bytes || has_rows)
     } else {
         false
     }
@@ -592,9 +663,27 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
         }
     }
 
+    if is_excluded(opts.root_path, exclusions) {
+        return diskpulse_blood.models.ScanSummaryDto {
+            root_path: opts.root_path.clone(),
+            nodes: Vec.new<diskpulse_blood.models.ScannedNodeDto>(),
+            tracked_large_files: Vec.new<diskpulse_blood.models.ScannedNodeDto>(),
+            permission_limited: Vec.new<diskpulse_blood.models.PermissionLimitedDto>(),
+            total_allocated_bytes: 0,
+            total_logical_bytes: 0,
+            hard_link_saved_bytes: 0,
+            dataless_file_count: 0,
+            dataless_logical_bytes: 0,
+            total_files_visited: 0,
+        }
+    }
+
+    let root_cloud = is_cloud_path(opts.root_path)
+    let root_display = base_name(opts.root_path, opts.volume_name)
+
     let root_stat = DarwinStat {
         status: -1, dev: 0, ino: 0u64, nlink: 0u32, flags: 0u32,
-        allocated_bytes: 0, logical_bytes: 0, mtime_sec: 0,
+        allocated_bytes: 0, logical_bytes: 0, mtime_sec: 0, mtime_nsec: 0,
         is_dir: 0, is_reg: 0, is_dataless: 0, _pad: 0,
     }
     provide { std.mem.Arena } {
@@ -636,7 +725,7 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
             opts.max_tracked_large_files,
             exclusions
         )
-        let _ = walk_dir(mut state, opts.root_path.clone(), opts.volume_name.clone(), -1, 0, false, opts.shallow_direct_files_only)
+        let _ = walk_dir(mut state, opts.root_path.clone(), root_display.clone(), -1, 0, root_cloud, opts.shallow_direct_files_only)
         DarwinFs.worker_buf_destroy(state.buf_handle)
         if opts.throttle_io { let _ = DarwinFs.set_iopol_throttle(prev_io) }
         return finalize_summary(opts.root_path, move state)
@@ -682,6 +771,7 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
     }
 
     let prefix = if opts.root_path == "/" { "/" } else { "${opts.root_path}/" }
+    let root_cleanup_dir = is_cleanup_folder(opts.root_path)
     let root_remainder = empty_totals()
     let top_dirs = Vec.new<ChildDir>()
     let e = make_zero_entry()
@@ -717,7 +807,7 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
                     })
                 }
             } else if e.obj_type == 1 {
-                let is_dataless = (e.flags & sf_dataless()) != 0u32
+                let is_dataless = (e.flags & sf_dataless()) != 0u32 || (root_cloud && e.allocated_bytes == 0 && e.logical_bytes > 0)
                 if is_dataless {
                     root_remainder.dataless_count = root_remainder.dataless_count + 1
                     root_remainder.dataless_logical = root_remainder.dataless_logical + e.logical_bytes
@@ -740,23 +830,58 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
                             let _ = root_state.local_seen_links.insert(e.ino)
                         }
                     }
-                    let idx = root_state.nodes.len()
-                    root_state.nodes.push(diskpulse_blood.models.ScannedNodeDto {
-                        path: child_path.clone(),
-                        display_name: entry_name.clone(),
-                        allocated_bytes: charged,
-                        logical_bytes: logical,
-                        file_count: 1,
-                        is_directory: false,
-                        modified_epoch_sec: e.mtime_sec,
-                        has_modified: e.mtime_sec > 0,
-                        flags: fflags,
-                        volume_name: opts.volume_name.clone(),
-                        dataless_placeholder_count: 0,
-                        dataless_logical_bytes: 0,
-                    })
-                    if is_hl && charged > 0 {
-                        root_state.hard_links.push(HardLinkCharge { node_idx: idx, dev: e.dev, ino: e.ino, allocated: charged })
+                    let emit_root_file = charged >= opts.min_separate_node_bytes
+                        || (root_cleanup_dir && !is_hl && charged > 0 && is_cleanup_file(opts.root_path, entry_name))
+                    let mutable = (e.flags & uf_sf_immutable()) == 0u32
+                    let track_root_file = opts.max_tracked_large_files > 0 && mutable && charged > 0 && !is_hl
+                    if emit_root_file || track_root_file {
+                        let node_dto = diskpulse_blood.models.ScannedNodeDto {
+                            path: child_path.clone(),
+                            display_name: entry_name.clone(),
+                            allocated_bytes: charged,
+                            logical_bytes: logical,
+                            file_count: 1,
+                            is_directory: false,
+                            modified_epoch_sec: e.mtime_sec,
+                            has_modified: e.mtime_sec > 0,
+                            flags: fflags,
+                            volume_name: opts.volume_name.clone(),
+                            dataless_placeholder_count: 0,
+                            dataless_logical_bytes: 0,
+                        }
+                        if emit_root_file {
+                            let idx = root_state.nodes.len()
+                            root_state.nodes.push(diskpulse_blood.models.ScannedNodeDto {
+                                path: node_dto.path.clone(),
+                                display_name: node_dto.display_name.clone(),
+                                allocated_bytes: node_dto.allocated_bytes,
+                                logical_bytes: node_dto.logical_bytes,
+                                file_count: node_dto.file_count,
+                                is_directory: node_dto.is_directory,
+                                modified_epoch_sec: node_dto.modified_epoch_sec,
+                                has_modified: node_dto.has_modified,
+                                flags: node_dto.flags,
+                                volume_name: node_dto.volume_name.clone(),
+                                dataless_placeholder_count: node_dto.dataless_placeholder_count,
+                                dataless_logical_bytes: node_dto.dataless_logical_bytes,
+                            })
+                            if is_hl && charged > 0 {
+                                root_state.hard_links.push(HardLinkCharge { node_idx: idx, dev: e.dev, ino: e.ino, allocated: charged })
+                            }
+                        } else {
+                            root_remainder.files = root_remainder.files + 1
+                            root_remainder.allocated = root_remainder.allocated + charged
+                            root_remainder.logical = root_remainder.logical + logical
+                            root_remainder.flags = root_remainder.flags | fflags
+                        }
+                        if track_root_file {
+                            track_large_file(mut root_state, move node_dto)
+                        }
+                    } else {
+                        root_remainder.files = root_remainder.files + 1
+                        root_remainder.allocated = root_remainder.allocated + charged
+                        root_remainder.logical = root_remainder.logical + logical
+                        root_remainder.flags = root_remainder.flags | fflags
                     }
                 }
             }
@@ -765,12 +890,13 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
     }
     DarwinFs.close_fd(fd)
 
-    // Expand depth 1 directories one more level (depth 2) before parallel fan-out
+    // Only expand depth-1 directories into depth-2 work items for large volume roots (/) or /System/Volumes/Data
+    // so small subtrees preserve their exact depth-1 parent rows without spilling into root remainder.
+    let expand_depth2 = opts.root_path == "/System/Volumes/Data" || opts.root_path == "/"
     let work_items = Vec.new<WorkItem>()
     for td in move top_dirs {
-        let td_lower = diskpulse_blood.rules.ascii_lower(td.path)
-        let td_cloud = td_lower.contains("/library/cloudstorage") || td_lower.contains("/library/mobile documents")
-        if is_opaque_package(td.name) || opts.max_detail_depth <= 2 {
+        let td_cloud = root_cloud || is_cloud_path(td.path)
+        if !expand_depth2 || is_opaque_package(td.name) || opts.max_detail_depth <= 2 {
             work_items.push(WorkItem { path: td.path.clone(), name: td.name.clone(), depth: 1, in_cloud: td_cloud })
             continue
         }
@@ -988,7 +1114,7 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
     }
 
     if root_remainder.files > 0 || root_remainder.dataless_count > 0 || root_state.nodes.is_empty() {
-        let display = if root_state.nodes.is_empty() { opts.volume_name.clone() } else { "${opts.volume_name} · other" }
+        let display = if root_state.nodes.is_empty() { root_display.clone() } else { "${root_display} · other" }
         root_state.nodes.push(diskpulse_blood.models.ScannedNodeDto {
             path: opts.root_path.clone(),
             display_name: display,

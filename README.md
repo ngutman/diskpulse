@@ -10,19 +10,19 @@
 
 <p align="center">
   <a href="https://github.com/ngutman/diskpulse/releases/latest"><img src="https://img.shields.io/github/v/release/ngutman/diskpulse?style=flat-square&color=3b82f6" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/macOS-14.0%2B-3b82f6?style=flat-square" alt="macOS 14.0+" />
-  <img src="https://img.shields.io/badge/Swift-6%20%C2%B7%20Native-1f2937?style=flat-square" alt="Swift 6 Native" />
+  <img src="https://img.shields.io/badge/macOS-15.0%2B%20%C2%B7%20Apple%20Silicon-3b82f6?style=flat-square" alt="macOS 15.0+ Apple Silicon" />
+  <img src="https://img.shields.io/badge/Engine-Blood%200.0.19-dc2626?style=flat-square" alt="Powered by Blood" />
+  <img src="https://img.shields.io/badge/UI-SwiftUI%20%2B%20AppKit-1f2937?style=flat-square" alt="SwiftUI + AppKit" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20Local%20%C2%B7%20Opt--in%20Cleanup-16a34a?style=flat-square" alt="100% Local · Opt-in cleanup" />
-  <img src="https://img.shields.io/badge/Dependencies-Zero-334155?style=flat-square" alt="Zero Dependencies" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-475569?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p align="center">
+  <a href="#powered-by-blood">Powered by Blood</a> &nbsp;·&nbsp;
   <a href="#features">Features</a> &nbsp;·&nbsp;
   <a href="#how-it-compares">How It Compares</a> &nbsp;·&nbsp;
   <a href="#apfs--macos-accounting">APFS Accounting</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
-  <a href="#optional-setup--diagnostics">Diagnostics</a> &nbsp;·&nbsp;
   <a href="ARCHITECTURE.md">Architecture</a>
 </p>
 
@@ -37,8 +37,26 @@
 </p>
 
 <p align="center">
-  <sub>Native SwiftUI + AppKit · Adaptive Dark &amp; Light modes · Zero network calls · Built for macOS APFS</sub>
+  <sub>Powered by <a href="https://blood-lang.org">Blood</a> core engine · Native SwiftUI + AppKit Tahoe Glass UI · Zero network calls · Built for macOS APFS</sub>
 </p>
+
+---
+
+## Powered by Blood
+
+DiskPulse's core monitoring engine ([`BloodCore/`](BloodCore/)) is written in **[Blood](https://blood-lang.org)** ([`anomalyco/blood`](https://github.com/anomalyco/blood)) — a memory-safe, zero-GC, zero-`unsafe` systems programming language with typed algebraic effects and structured concurrency — compiled to a native ARM64 static library (`libdiskpulse_blood.a`) linked into the macOS Tahoe Glass UI over Blood's `@export` C ABI.
+
+Benchmarked head-to-head against the original Swift 6 (`-O -wmo`) engine inside an isolated **macOS 15.7.7 (Apple Silicon, 4 vCPU, 8 GiB RAM) Tart VM** with 100% byte, hard-link, sparse-file, and UI parity:
+
+| Workload | Swift 6 (`-O -wmo`) | Blood 0.0.19 (`--release`) | Improvement |
+| :--- | ---: | ---: | :--- |
+| **Rule Classification** (100,000 macOS paths) | 765.7 ms · 15.1 MiB | **54.0 ms · 1.6 MiB** | **14.2× faster · 9.3× less RAM** |
+| **Delta Computation** (50 × 2,000 items) | 138.5 ms · 13.6 MiB | **13.8 ms · 4.3 MiB** | **10.1× faster · 3.1× less RAM** |
+| **In-App APFS Scanner** (40,200 files via C ABI) | 33.4 ms | **17.0 ms** | **1.96× faster** |
+| **Real `/System/Volumes/Data`** (193,470 files) | 2.31 s · 161 ms user · 6.1 MiB | **1.91 s · 97 ms user · 4.3 MiB** | **1.21× faster · −40% user CPU · −29% RAM** |
+| **Live App Idle RSS** | 82.0 MiB | **71.9 MiB** | **−12% footprint** |
+
+Huge credit to Kit Langton and the **[Blood](https://blood-lang.org)** / **[Anomaly](https://github.com/anomalyco/blood)** team for building a systems language where zero-allocation work-stealing traversal, typed effect capabilities, and clean C-ABI interop work out of the box.
 
 ---
 
@@ -144,17 +162,25 @@ Try the workflow with synthetic data using `--demo`. Demo cleanup never touches 
 
 ### Build from Source
 
-Requires **macOS 14.0+** and **Xcode 16+ / Swift 6.0+** (zero external SwiftPM dependencies).
+Requires **macOS 15.0+ (Apple Silicon)**, **Xcode 16+ / Swift 6.0+**, and the **[Blood](https://blood-lang.org) toolchain** (`anomalyco/blood`).
 
 ```bash
-# Clone the repository
+# 1. Install the Blood toolchain (once)
+curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+# 2. Clone the repository
 git clone https://github.com/ngutman/diskpulse.git
 cd diskpulse
 
-# Run the test suite (unit, integration, regression & fuzz tests)
+# 3. Test & build the Blood core static library
+(cd BloodCore && blood test && mkdir -p build && \
+  blood build diskpulse_blood --release --emit staticlib --emit-header build/diskpulse_blood.h -o build/libdiskpulse_blood.a)
+
+# 4. Run the full test suite (unit, integration, regression & fuzz tests)
 swift test
 
-# Build & sign standalone DiskPulse.app
+# 5. Build & sign standalone DiskPulse.app
 ./scripts/bundle-app.sh release
 open dist/DiskPulse.app
 
@@ -196,7 +222,8 @@ DiskPulse ships with an off-by-default diagnostics flight recorder for inspectin
 
 ---
 
-## Architecture &amp; License
+## Credits, Architecture &amp; License
 
+- Core storage scanning, classification, delta, and alert engines are built with **[Blood](https://blood-lang.org)** ([`anomalyco/blood`](https://github.com/anomalyco/blood)).
 - See [ARCHITECTURE.md](ARCHITECTURE.md) for the module layout, APFS accounting model, and the opt-in cleanup boundary (`CleanupSession` + `CleanupExecutor`).
 - Released under the [MIT License](LICENSE).

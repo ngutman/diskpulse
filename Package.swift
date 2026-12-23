@@ -8,7 +8,6 @@ let package = Package(
     ],
     products: [
         .library(name: "DiskPulseCore", targets: ["DiskPulseCore"]),
-        .library(name: "DiskPulseBlood", targets: ["DiskPulseBlood"]),
         .executable(name: "DiskPulse", targets: ["DiskPulse"])
     ],
     targets: [
@@ -16,28 +15,21 @@ let package = Package(
         .systemLibrary(name: "DiskPulseBloodC"),
         .target(
             name: "DiskPulseCore",
-            dependencies: ["CleanupPlatform"],
+            dependencies: ["CleanupPlatform", "DiskPulseBloodC"],
             path: "Sources/DiskPulseCore",
             linkerSettings: [
+                .unsafeFlags([
+                    "BloodCore/build/libdiskpulse_blood.a"
+                ]),
                 .linkedLibrary("sqlite3"),
                 .linkedFramework("CoreServices"),
                 .linkedFramework("DiskArbitration"),
                 .linkedFramework("Foundation")
             ]
         ),
-        .target(
-            name: "DiskPulseBlood",
-            dependencies: ["DiskPulseCore", "DiskPulseBloodC"],
-            path: "Sources/DiskPulseBlood",
-            linkerSettings: [
-                .unsafeFlags([
-                    "Experimental/BloodCore/build/libdiskpulse_blood.a"
-                ])
-            ]
-        ),
         .executableTarget(
             name: "DiskPulse",
-            dependencies: ["DiskPulseCore", "DiskPulseBlood"],
+            dependencies: ["DiskPulseCore"],
             path: "Sources/DiskPulse",
             linkerSettings: [
                 .linkedFramework("SwiftUI"),
@@ -48,7 +40,7 @@ let package = Package(
         ),
         .testTarget(
             name: "DiskPulseTests",
-            dependencies: ["DiskPulseCore", "DiskPulseBlood", "DiskPulse"],
+            dependencies: ["DiskPulseCore", "DiskPulse"],
             path: "Tests/DiskPulseTests"
         )
     ]

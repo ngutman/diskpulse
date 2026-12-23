@@ -21,6 +21,7 @@ typedef struct {
     int64_t allocated_bytes;
     int64_t logical_bytes;
     int64_t mtime_sec;
+    int64_t mtime_nsec;
     int32_t is_dir;
     int32_t is_reg;
     int32_t is_dataless;

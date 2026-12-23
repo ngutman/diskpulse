@@ -28,7 +28,7 @@ jobs:
 
       - name: Test & build Blood core static library
         run: |
-          cd Experimental/BloodCore
+          cd BloodCore
           blood check
           blood test
           mkdir -p build

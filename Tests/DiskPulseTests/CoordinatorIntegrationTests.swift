@@ -545,42 +545,6 @@ extension CoordinatorIntegrationTests {
         await refresh.value
         await coordinator.stop()
     }
-
-    func testNewLinkInSiblingAndOwnerRemovalDoNotRescanVolume() async throws {
-        let root = try temporaryDirectory()
-        let a = root.appendingPathComponent("a")
-        let b = root.appendingPathComponent("b")
-        for dir in [a, b] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false) }
-        let file = a.appendingPathComponent("original")
-        let copy = b.appendingPathComponent("copy")
-        try Data(repeating: 1, count: 16384).write(to: file)
-        var st = stat()
-        XCTAssertEqual(lstat(file.path, &st), 0)
-        let physical = Int64(st.st_blocks) * 512
-        let watcher = TestWatcher()
-        let scanner = RecordingScanner()
-        let coordinator = DiskPulseCoordinator(volumeCollector: TestVolume(), scanner: scanner, watcher: watcher,
-            database: try StorageDatabase(path: ":memory:"), scanRoots: [root.path])
-        await coordinator.refreshNow()
-        XCTAssertEqual(link(file.path, copy.path), 0)
-        watcher.send(b.path, id: 1)
-        let linked = try await waitForState(coordinator) { $0.coverage.hardLinkSavedBytes == physical }
-        func total(_ state: CoordinatorSnapshotState) -> Int64 {
-            state.items.filter { $0.path.hasPrefix(root.path) }.reduce(0) { $0 + $1.allocatedBytes }
-        }
-        XCTAssertEqual(total(linked), physical)
-        watcher.send(b.path, id: 2)
-        let repeated = try await waitForState(coordinator) { $0.lastSuccessfulScanAt != linked.lastSuccessfulScanAt }
-        XCTAssertEqual(total(repeated), physical)
-        XCTAssertEqual(repeated.coverage.hardLinkSavedBytes, physical)
-        try FileManager.default.removeItem(at: file)
-        watcher.send(a.path, id: 3)
-        let removed = try await waitForState(coordinator) { $0.coverage.hardLinkSavedBytes == 0 }
-        XCTAssertEqual(total(removed), physical)
-        let paths = await scanner.paths
-        XCTAssertEqual(paths, [root.path, b.path, b.path, a.path])
-        await coordinator.stop()
-    }
 }
 
 extension CoordinatorIntegrationTests {

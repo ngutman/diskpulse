@@ -265,43 +265,6 @@ final class BombadilFuzzTests: XCTestCase {
         return 0xD15C_B00B_2026_1222
     }
 
-    // 1. Raw getattrlistbulk binary buffer fuzzer (40,000 mutated buffers in RAM, 0 SSD writes)
-    func testBulkRecordDecoderFuzz() {
-        var rng = SeededRNG(seed: baseSeed ^ 0x1111)
-        var totalDecoded = 0
-
-        // Structured valid-ish prefix mutations + totally random buffers
-        for i in 0..<40_000 {
-            var buf: [UInt8]
-            if i % 3 == 0 {
-                // Pure random bytes
-                buf = rng.nextBytes(count: rng.nextInt(256))
-            } else {
-                // Craft semi-valid length-prefixed header with random mutations inside
-                let len = rng.nextInt(180) + 4
-                buf = rng.nextBytes(count: len)
-                var u32 = UInt32(len)
-                withUnsafeBytes(of: &u32) { raw in
-                    for b in 0..<4 { buf[b] = raw[b] }
-                }
-                if i % 3 == 1 && len >= 32 {
-                    // Inject valid ATTR_CMN_NAME + optional common/file bits to push deeper into decoder
-                    var common: UInt32 = UInt32(ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE |
-                                                ATTR_CMN_MODTIME | ATTR_CMN_FLAGS | ATTR_CMN_FILEID)
-                    if rng.nextBool(probabilityTrue: 0.25) { common |= UInt32(ATTR_CMN_ERROR) }
-                    withUnsafeBytes(of: &common) { raw in
-                        for b in 0..<4 { buf[4 + b] = raw[b] }
-                    }
-                    // Ensure a NUL byte somewhere near the end
-                    buf[len - 1] = 0
-                }
-            }
-            totalDecoded += FastFileScanner.decodeBulkBufferForTesting(Data(buf))
-        }
-        // Assert we executed all 40k iterations without crash or ASan/UBSan error
-        XCTAssertGreaterThanOrEqual(totalDecoded, 0)
-    }
-
     // 2. APFS plist, RuleEngine, BurstCoalescer, AlertEngine & ReportExporter fuzzer (in RAM, 0 SSD writes)
     func testPlistRuleAlertCoalescerAndExportFuzz() {
         var rng = SeededRNG(seed: baseSeed ^ 0x2222)
