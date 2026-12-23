@@ -304,8 +304,15 @@ public actor DiskPulseCoordinator {
     package func refreshAfterCleanup(_ files: [CleanupFile]) async {
         guard let id = session, !files.isEmpty else { return }
         let folders = Set(files.compactMap { file -> String? in
-            guard let location = CleanupCategory.location(file.path), location.category == file.category,
-                  CleanupCategory.accepts(location) else { return nil }
+            let location: (category: CleanupCategory, path: String)
+            if file.category == .selected {
+                location = (.selected, RuleEngine.normalizedPath(file.path))
+            } else if let found = CleanupCategory.location(file.path), found.category == file.category {
+                location = found
+            } else {
+                return nil
+            }
+            guard CleanupCategory.accepts(location) else { return nil }
             return (location.path as NSString).deletingLastPathComponent
         })
         guard !folders.isEmpty else { return }

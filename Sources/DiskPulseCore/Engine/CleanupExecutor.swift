@@ -198,8 +198,15 @@ package actor CleanupExecutor: CleanupStore {
               let record = candidate(location.category, parent: parent, name: full.lastPathComponent),
               record.file.bytes == item.allocatedBytes, record.stamp.size == item.logicalBytes else { return nil }
         if let date = item.modifiedAt {
+            let observed = date.timeIntervalSince1970
+            guard observed.isFinite else { return nil }
             let modified = Double(record.stamp.modified) + Double(record.stamp.modifiedNS) / 1e9
-            guard abs(date.timeIntervalSince1970 - modified) < 0.000001 else { return nil }
+            if observed.truncatingRemainder(dividingBy: 1) == 0 {
+                // Full directory scans report whole-second mtime; probeFiles reports sub-second mtime.
+                guard observed == Double(record.stamp.modified) else { return nil }
+            } else {
+                guard abs(observed - modified) < 0.000001 else { return nil }
+            }
         }
         queued[record.file.path] = record
         return record.file
@@ -248,7 +255,7 @@ package actor CleanupExecutor: CleanupStore {
             records[pick.file.id] = pick
             result.files.append(pick.file)
         }
-        for category in CleanupCategory.allCases {
+        for category in CleanupCategory.discoverableCases {
             var remaining = entryLimit
             let path = home + "/" + category.root
             guard !exclusions.contains(path) else {
@@ -329,13 +336,14 @@ package actor CleanupExecutor: CleanupStore {
         guard !exclusions.contains(record.file.path), !exclusions.contains(full) else {
             throw Blocked("Excluded in Settings.")
         }
-        if record.file.name.lowercased().hasSuffix(".dmg") {
+        let checkMounted = record.file.category == .selected || record.file.name.lowercased().hasSuffix(".dmg")
+        if checkMounted {
             guard let paths = await mountedImages(review: review) else {
                 throw Blocked("Couldn’t verify mounted disk images.")
             }
             for image in paths {
                 var s = stat()
-                if image == full || (lstat(image, &s) == 0 && s.st_dev == stamp.device && s.st_ino == stamp.inode) {
+                if image == full || (stat(image, &s) == 0 && s.st_dev == stamp.device && s.st_ino == stamp.inode) {
                     throw Blocked("Eject the mounted image first.")
                 }
             }
@@ -343,6 +351,9 @@ package actor CleanupExecutor: CleanupStore {
         try Task.checkCancellation()
         let dir = try Directory(path, device: stamp.device, inode: record.trashParent ?? record.originalParent,
                                 searchOnly: record.trashParent != nil)
+        guard faccessat(dir.fd, ".", W_OK | X_OK, 0) == 0 else {
+            throw Blocked("Folder is read-only or not writable.")
+        }
         let fresh = try dir.file(name)
         // macOS can update ctime asynchronously after a move into Trash. Only accept
         // that difference for our own move, with the original write generation.
@@ -455,7 +466,7 @@ package actor CleanupExecutor: CleanupStore {
         var stem = (name as NSString).deletingPathExtension
         if stem.utf8.count > 200 { stem = String(stem.prefix(45)) }
         if stem.utf8.count > 200 { stem = "DiskPulse" }
-        return stem + "-" + UUID().uuidString + "." + ext
+        return ext.isEmpty ? (stem + "-" + UUID().uuidString) : (stem + "-" + UUID().uuidString + "." + ext)
     }
 
     private enum Operation {

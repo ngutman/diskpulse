@@ -77,7 +77,7 @@ struct CleanupView: View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Categories").captionStyle(t.muted).padding(.bottom, 6)
-                ForEach(CleanupCategory.allCases, id: \.self) { category in
+                ForEach(session.visibleCategories, id: \.self) { category in
                     let files = session.groups[category] ?? []
                     let checked = session.counts[category] ?? 0
                     Button { session.category = category } label: {
@@ -97,12 +97,13 @@ struct CleanupView: View {
                     }.buttonStyle(.plain)
                 }
                 Spacer()
-                guidance("Protected items", "System files, cloud placeholders, project folders and virtual disks stay out of cleanup.")
+                guidance("Protected items", "System files, cloud placeholders, hard links, git worktrees and open files stay protected.")
             }.padding(15).frame(width: 310)
             Divider()
             VStack(alignment: .leading, spacing: 12) {
                 Text(session.category.rawValue).font(.headline)
-                Text("~/" + session.category.root).font(.system(size: 11, design: .monospaced)).foregroundStyle(t.sub)
+                Text(session.category.isDiscoverable ? "~/" + session.category.root : "Selected from What Changed & Explore")
+                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(t.sub)
                 let files = session.groups[session.category] ?? []
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
@@ -120,7 +121,16 @@ struct CleanupView: View {
                                         if let project = file.project {
                                             Text(project).font(.caption).foregroundStyle(t.accent).lineLimit(1)
                                         }
-                                        Text(file.name).fontWeight(.medium).lineLimit(2).truncationMode(.middle)
+                                        HStack(spacing: 6) {
+                                            Text(file.name).fontWeight(.medium).lineLimit(2).truncationMode(.middle)
+                                            if file.category == .selected {
+                                                Text("Review carefully").badge(t.warning).fixedSize()
+                                            }
+                                        }
+                                        if file.category == .selected {
+                                            Text(file.path).font(.system(size: 10.5, design: .monospaced))
+                                                .foregroundStyle(t.sub).lineLimit(2).truncationMode(.middle)
+                                        }
                                         Text("Modified \(file.modified.formatted(date: .abbreviated, time: .omitted))")
                                             .font(.caption).foregroundStyle(t.sub)
                                     }
@@ -268,6 +278,7 @@ struct CleanupView: View {
 private extension CleanupCategory {
     var symbol: String {
         switch self {
+        case .selected: "star.fill"
         case .installers: "externaldrive.badge.checkmark"
         case .packages: "shippingbox"
         case .logs: "hammer"
@@ -275,6 +286,7 @@ private extension CleanupCategory {
     }
     var color: Color {
         switch self {
+        case .selected: .blue
         case .installers: .teal
         case .packages: .indigo
         case .logs: .blue
@@ -282,6 +294,7 @@ private extension CleanupCategory {
     }
     var advice: String {
         switch self {
+        case .selected: "Items you picked directly. Verify no app or virtual machine needs these files before moving to Trash or deleting."
         case .installers: "Keep any installers you need offline. Confirm you have another copy before deleting one."
         case .packages: "Homebrew may need to download a bottle again. Existing cache links may stop working."
         case .logs: "Xcode may still list deleted reports in its history. Project sources, archives and signing assets stay in place."

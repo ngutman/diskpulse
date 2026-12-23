@@ -339,12 +339,155 @@ private actor MemoryCleanup: CleanupStore {
         XCTAssertEqual(candidate(base + "Project-abc/Logs/Build/" + log), .logs)
         XCTAssertEqual(candidate("~/Library/Caches/Homebrew/downloads/" + String(repeating: "a", count: 64)
             + "--tool.bottle.tar.gz"), .packages)
-        for path in ["/System/Volumes/Data/System/Library/AssetsV2/simulator.asset/Restore/runtime.dmg",
-                     "/Users/alice/Downloads/Studio.dmg", "~/Downloads-old/A.pkg", "~/Downloads/../A.pkg",
-                     "~/Downloads//A.pkg", "~/Downloads/nested/A.pkg", "~/Downloads/notes.txt",
-                     base + "Project-abc/Logs/Test/" + log, base + "Project-abc/Logs/Build/../" + log] {
-            XCTAssertNil(candidate(path), path)
+        // Explicit user-selected regular files under ~ map to .selected (never auto-discovered).
+        for path in ["~/.tart/vms/diskpulse-bench-base/disk.img",
+                     "/System/Volumes/Data" + home + "/.tart/vms/diskpulse-bench-base/disk.img",
+                     "~/Downloads-old/A.pkg",
+                     "~/Downloads/nested/A.pkg",
+                     "~/Downloads/notes.txt",
+                     "~/Library/Caches/custom/blob.bin",
+                     "~/Library/Logs/custom/app.log",
+                     "~/bigdump"] {
+            XCTAssertEqual(candidate(path), .selected, path)
+            let item = RuleEngine(homeDirectory: home).classify(node: ScannedNode(
+                path: path, displayName: "file", allocatedBytes: 4096, logicalBytes: 7, isDirectory: false))
+            XCTAssertNil(CleanupCategory.protectionReason(item, home: home), path)
         }
+        // System, foreign-user, app-managed, cloud-synced, Library app-data, opaque bundles,
+        // traversal, credential, Trash, git-internal, and hidden-leaf paths stay blocked.
+        for path in ["/System/Volumes/Data/System/Library/AssetsV2/simulator.asset/Restore/runtime.dmg",
+                     "/Users/alice/Downloads/Studio.dmg", "~/Downloads/../A.pkg",
+                     "~/Downloads//A.pkg",
+                     "~/foo/../bar.img", "~/foo//bar.img",
+                     base + "Project-abc/Logs/Test/" + log, base + "Project-abc/Logs/Build/../" + log,
+                     "~/.Trash/old.img", "~/.TRASH/old.img",
+                     "~/.ssh/id_ed25519", "~/.gnupg/secring.gpg",
+                     "~/Dropbox/SyncFile.dmg", "~/DROPBOX/SyncFile.dmg",
+                     "~/Library/Keychains/login.keychain-db", "~/LIBRARY/KEYCHAINS/login.keychain-db",
+                     "~/Library/Preferences/com.apple.finder.plist",
+                     "~/Library/Mobile Documents/com~apple~CloudDocs/doc.pdf",
+                     "~/Library/Application Support/DiskPulse/history.sqlite",
+                     "~/Library/Containers/com.example.app/Data/state.db",
+                     "~/Library/Group Containers/group.example/shared.db",
+                     "~/Library/CloudStorage/iCloud/file.img",
+                     "~/Backups/Archive.sparsebundle/bands/0",
+                     "~/VMs/Ubuntu.vmwarevm/disk.vmdk",
+                     "~/Apps/Demo.app/Contents/MacOS/Demo",
+                     "~/workspace/repo/.git/objects/pack/pack.idx",
+                     "~/.tart/vms/diskpulse-bench-base/.hidden.img"] {
+            XCTAssertNil(candidate(path), path)
+            let item = RuleEngine(homeDirectory: home).classify(node: ScannedNode(
+                path: path, displayName: "file", allocatedBytes: 4096, logicalBytes: 7, isDirectory: false))
+            XCTAssertNotNil(CleanupCategory.protectionReason(item, home: home), path)
+        }
+        // Zero-byte and unknown-directory items must also report a protectionReason.
+        let unknownDir = ClassifiedItem(
+            id: "~/scratch/legacy.img", name: "legacy.img", path: "~/scratch/legacy.img",
+            allocatedBytes: 4096, logicalBytes: 4096, purpose: .otherData, software: "Other",
+            location: "Home", cleanup: .keepByDefault, volume: "Data", safetyNote: "",
+            apfsCaveat: "", attribution: .init(confidence: .pathOwner, ownerLabel: "Other"),
+            isDirectory: nil
+        )
+        XCTAssertNil(CleanupCategory.candidate(unknownDir, home: home))
+        XCTAssertNotNil(CleanupCategory.protectionReason(unknownDir, home: home))
+        let zeroBytes = ClassifiedItem(
+            id: "~/scratch/empty.img", name: "empty.img", path: "~/scratch/empty.img",
+            allocatedBytes: 0, logicalBytes: 0, purpose: .otherData, software: "Other",
+            location: "Home", cleanup: .keepByDefault, volume: "Data", safetyNote: "",
+            apfsCaveat: "", attribution: .init(confidence: .pathOwner, ownerLabel: "Other"),
+            isDirectory: false
+        )
+        XCTAssertNil(CleanupCategory.candidate(zeroBytes, home: home))
+        XCTAssertNotNil(CleanupCategory.protectionReason(zeroBytes, home: home))
+    }
+
+    func testUserSelectedQueueAddClearAndVisibleCategories() async throws {
+        let model = AppViewModel(source: DemoDataSource())
+        let diskImg = ClassifiedItem(
+            id: "~/.tart/vms/diskpulse-bench-base/disk.img",
+            name: "disk.img",
+            path: "~/.tart/vms/diskpulse-bench-base/disk.img",
+            allocatedBytes: 33_400_000_000,
+            logicalBytes: 50_000_000_000,
+            purpose: .otherData,
+            software: "Other files",
+            location: "Hidden home",
+            cleanup: .keepByDefault,
+            volume: "Data",
+            safetyNote: CleanupTier.keepByDefault.defaultGuidance,
+            apfsCaveat: "Sparse allocated blocks",
+            flags: .sparse,
+            attribution: .init(confidence: .pathOwner, ownerLabel: "Other files"),
+            isDirectory: false
+        )
+        XCTAssertEqual(CleanupCategory.candidate(diskImg)?.category, .selected)
+        // Without user picks, .selected stays hidden from CleanupView categories.
+        model.openCleanup()
+        let emptySession = try XCTUnwrap(model.cleanup)
+        XCTAssertFalse(emptySession.visibleCategories.contains(.selected))
+        model.cleanup = nil
+
+        // Idempotent addToCleanup queues once and does not toggle off on repeat.
+        let firstAdd = await model.addToCleanup(diskImg)
+        let secondAdd = await model.addToCleanup(diskImg)
+        XCTAssertNil(firstAdd)
+        XCTAssertNil(secondAdd)
+        XCTAssertEqual(model.cleanupQueue.count, 1)
+        XCTAssertEqual(model.cleanupQueueBytes, 33_400_000_000)
+
+        // Opening cleanup automatically focuses Added by you with the file selected.
+        model.openCleanup()
+        let session = try XCTUnwrap(model.cleanup)
+        XCTAssertEqual(session.category, .selected)
+        XCTAssertTrue(session.visibleCategories.contains(.selected))
+        XCTAssertEqual(session.selected.map(\.path), [diskImg.path])
+
+        // Excluding the sole .selected file falls category back to a visible category.
+        session.updateExclusions(["~/.TART"])
+        XCTAssertFalse(session.visibleCategories.contains(.selected))
+        XCTAssertEqual(session.category, .installers)
+        model.cleanup = nil
+
+        // Clearing queue empties state cleanly.
+        model.clearCleanupQueue()
+        XCTAssertTrue(model.cleanupQueue.isEmpty)
+        XCTAssertEqual(model.cleanupQueueBytes, 0)
+    }
+
+    func testClearDuringInFlightQueuePreventsReinsertion() async throws {
+        let store = MemoryCleanup()
+        let item = try XCTUnwrap(DemoDataSource().items.first { $0.path == "~/Downloads/Studio-4.1.dmg" })
+        let draft = CleanupDraft(store: store, exclusions: [])
+        await store.configure(paused: true)
+        let addTask = Task { await draft.addAll([item]) }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await !store.isQueuePaused && ContinuousClock.now < deadline { await Task.yield() }
+        draft.clear()
+        await store.resumeQueue()
+        let error = await addTask.value
+        XCTAssertNotNil(error)
+        XCTAssertTrue(draft.files.isEmpty)
+    }
+
+    func testStorageRowParentHintDisambiguation() {
+        XCTAssertEqual(
+            StorageRow.parentHint(for: "~/.tart/vms/diskpulse-bench-base/disk.img"),
+            "…/diskpulse-bench-base"
+        )
+        XCTAssertEqual(
+            StorageRow.parentHint(for: "/System/Volumes/Data/Users/demo/.tart/vms/macos-ci/disk.img"),
+            "…/macos-ci"
+        )
+        XCTAssertEqual(StorageRow.parentHint(for: "~/disk.img"), "~")
+        XCTAssertNil(StorageRow.parentHint(for: "/disk.img"))
+
+        let colliding = [
+            "~/.tart/vms/alpha/data/disk.img",
+            "~/.tart/vms/beta/data/disk.img"
+        ]
+        let hints = StorageRow.parentHints(for: colliding)
+        XCTAssertEqual(hints[colliding[0]], "…/alpha/data")
+        XCTAssertEqual(hints[colliding[1]], "…/beta/data")
     }
 
     func testExploreQueueSurvivesDismissalUntilActionOrDeselection() async throws {

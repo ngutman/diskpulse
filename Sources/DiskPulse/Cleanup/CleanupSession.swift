@@ -7,6 +7,7 @@ final class CleanupSession: Identifiable {
     enum Step { case loading, choose, checking, review, confirming, working, trash, finished }
     private let store: any CleanupStore
     private let queued: Set<UUID>
+    private let beforeLoad: (@MainActor () async -> Void)?
     private let didChange: ([CleanupFile]) -> Void
     private(set) var trashIssue: String?
     private(set) var trashPaths = [UUID: String]()
@@ -43,15 +44,28 @@ final class CleanupSession: Identifiable {
     }
     var change: Int64? { after?.change(since: before) }
 
+    var visibleCategories: [CleanupCategory] {
+        CleanupCategory.allCases.filter { $0.isDiscoverable || !(groups[$0] ?? []).isEmpty }
+    }
+
     init(store: any CleanupStore, category: CleanupCategory = .installers, queued: Set<UUID> = [],
-         didChange: @escaping ([CleanupFile]) -> Void = { _ in }) {
+         queuedFiles: [CleanupFile] = [],
+         didChange: @escaping ([CleanupFile]) -> Void = { _ in },
+         beforeLoad: (@MainActor () async -> Void)? = nil) {
+        self.beforeLoad = beforeLoad
         self.didChange = didChange
         self.store = store
         self.queued = queued
         self.category = category
         simulated = store is CleanupDemo
         if simulated {
-            inventory = CleanupDemo.sample
+            var base = CleanupDemo.sample
+            let knownPaths = Set(base.files.map(\.path))
+            let extra = queuedFiles
+                .filter { queued.contains($0.id) && !knownPaths.contains($0.path) }
+                .sorted { $0.bytes == $1.bytes ? $0.path < $1.path : $0.bytes > $1.bytes }
+            base.files = extra + base.files
+            inventory = base
             filterExcluded()
             selectQueuedFiles()
             step = .choose
@@ -68,6 +82,8 @@ final class CleanupSession: Identifiable {
 
     func load() async {
         guard !closing, step == .loading, loadingTask == nil else { return }
+        if let beforeLoad { await beforeLoad() }
+        guard !closing else { return }
         let task = Task { [store] in await store.discover() }
         loadingTask = task
         defer { loadingTask = nil; drain() }
@@ -93,6 +109,9 @@ final class CleanupSession: Identifiable {
         groups = Dictionary(grouping: inventory.files, by: \.category)
         byID = Dictionary(uniqueKeysWithValues: inventory.files.map { ($0.id, $0) })
         counts = Dictionary(grouping: summaryFiles, by: \.category).mapValues(\.count)
+        if !visibleCategories.contains(category) {
+            category = visibleCategories.first ?? .installers
+        }
     }
 
     private func filterExcluded() {
@@ -283,14 +302,32 @@ actor CleanupDemo: CleanupStore {
         .init(category: .logs, path: "~/Library/Developer/Xcode/DerivedData/Studio-demo/Logs/Build/demo.xcactivitylog", bytes: 800_000_000, modified: daysAgo(60))
     ])
     private var free: Int64 = 320_000_000_000
+    private var extraQueued = [String: CleanupFile]()
     func queue(_ item: ClassifiedItem) -> CleanupFile? {
-        guard let path = CleanupCategory.candidate(item)?.path, !exclusions.contains(path) else { return nil }
-        return Self.sample.files.first { $0.path == path }
+        guard let pick = CleanupCategory.candidate(item), !exclusions.contains(pick.path) else { return nil }
+        if let existing = Self.sample.files.first(where: { $0.path == pick.path }) {
+            return existing
+        }
+        let file = CleanupFile(category: pick.category, path: pick.path, bytes: item.allocatedBytes,
+                               modified: item.modifiedAt ?? .now)
+        extraQueued[pick.path] = file
+        return file
     }
-    func discover() -> CleanupInventory { Self.sample }
+    func unqueue(_ id: UUID) {
+        if let key = extraQueued.first(where: { $0.value.id == id })?.key { extraQueued[key] = nil }
+    }
+    func discover() -> CleanupInventory {
+        var result = Self.sample
+        let known = Set(result.files.map(\.path))
+        result.files = extraQueued.values.filter { !known.contains($0.path) } + result.files
+        return result
+    }
     func check(_ id: UUID) -> String? { nil }
     func perform(_ action: CleanupAction, id: UUID) -> String? {
-        if action.permanent, let file = Self.sample.files.first(where: { $0.id == id }) { free += file.bytes * 4 / 5 }
+        if action.permanent,
+           let file = (Self.sample.files + Array(extraQueued.values)).first(where: { $0.id == id }) {
+            free += file.bytes * 4 / 5
+        }
         return nil
     }
     func reading() async -> CleanupReading? {

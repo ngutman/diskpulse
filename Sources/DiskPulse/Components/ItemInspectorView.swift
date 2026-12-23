@@ -135,8 +135,33 @@ struct ItemInspectorView: View {
     private func actions(_ item: ClassifiedItem) -> some View {
         let actions = provider.actions(for: item, mode: model.source.monitoringMode)
         let path = (item.path as NSString).expandingTildeInPath
-        let pick = CleanupCategory.candidate(item)
+        let pick = isAbsentFromLatestScan ? nil : CleanupCategory.candidate(item)
         return VStack(alignment: .leading, spacing: 8) {
+            if let pick {
+                let queued = model.cleanupQueue[pick.path] != nil
+                HStack(spacing: 7) {
+                    Button {
+                        Task { feedback = await model.toggleCleanup(item) }
+                    } label: {
+                        Label(queued ? "Remove from cleanup" : "Add to cleanup",
+                              systemImage: queued ? "checkmark.circle.fill" : "plus.circle")
+                    }
+                    .buttonStyle(GlassButton(primary: !queued))
+                    .disabled(model.addingToCleanup.contains(pick.path))
+                    if queued {
+                        Button("Open cleanup…") { model.openCleanup(pick.category) }.buttonStyle(GlassButton(primary: true))
+                    }
+                }
+            } else if !isAbsentFromLatestScan,
+                      let location = CleanupCategory.discoverableLocation(item.path),
+                      location.path == "~/" + location.category.root,
+                      item.isDirectory == true || item.isRemainder {
+                Button("Browse \(location.category.rawValue.lowercased())…") { model.openCleanup(location.category) }
+                    .buttonStyle(GlassButton())
+            } else if !isAbsentFromLatestScan, let reason = CleanupCategory.protectionReason(item) {
+                Label(reason, systemImage: "lock").font(.caption).foregroundStyle(t.sub)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack(spacing: 6) {
                 ForEach(actions.filter { $0.isPrimary || $0.kind == .revealInFinder }) { action in
                     actionButton(action, emphasize: pick == nil)
@@ -149,27 +174,10 @@ struct ItemInspectorView: View {
                 }
             }
             ForEach(actions.filter { $0.kind == .copyDiagnosticCommand }) { action in actionButton(action) }
-            if let pick {
-                let queued = model.cleanupQueue[pick.path] != nil
-                HStack(spacing: 7) {
-                    Button {
-                        Task { feedback = await model.toggleCleanup(item) }
-                    } label: {
-                        Label(queued ? "Remove from cleanup" : "Add to cleanup",
-                              systemImage: queued ? "minus.circle" : "plus.circle")
-                    }
-                    .buttonStyle(GlassButton(primary: !queued))
-                    .disabled(model.addingToCleanup.contains(pick.path))
-                    if queued {
-                        Button("Open cleanup…") { model.openCleanup(pick.category) }.buttonStyle(GlassButton(primary: true))
-                    }
-                }
-            } else if let location = CleanupCategory.location(item.path), location.path == "~/" + location.category.root,
-                      item.isDirectory == true || item.isRemainder {
-                Button("Browse \(location.category.rawValue.lowercased())…") { model.openCleanup(location.category) }
-                    .buttonStyle(GlassButton())
-            } else if let reason = CleanupCategory.protectionReason(item) {
-                Label(reason, systemImage: "lock").font(.caption).foregroundStyle(t.sub)
+            if let pick, pick.category == .selected {
+                Label("Added under Added by you. Checked for open handles and mounted images before Trash or delete.",
+                      systemImage: "shield")
+                    .font(.caption).foregroundStyle(t.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }

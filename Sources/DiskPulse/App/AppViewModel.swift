@@ -208,6 +208,7 @@ enum ScanPacing: String, CaseIterable {
     private let makeCleanupStore: () -> any CleanupStore
     private var draft: CleanupDraft?
     var cleanupQueue: [String: CleanupFile] { draft?.files ?? [:] }
+    var cleanupQueueBytes: Int64 { CleanupFile.total(Array(cleanupQueue.values)) }
     var addingToCleanup: Set<String> { draft?.adding ?? [] }
 
     private func cleanupDraft() -> CleanupDraft {
@@ -222,15 +223,34 @@ enum ScanPacing: String, CaseIterable {
         return await cleanupDraft().toggle(item)
     }
 
+    func addToCleanup(_ item: ClassifiedItem) async -> String? {
+        guard !terminating, quitAfterDismissal == nil, cleanup == nil else { return nil }
+        return await cleanupDraft().add(item)
+    }
+
+    func addAllToCleanup(_ items: [ClassifiedItem]) async -> String? {
+        guard !terminating, quitAfterDismissal == nil, cleanup == nil else { return nil }
+        return await cleanupDraft().addAll(items)
+    }
+
+    func clearCleanupQueue() {
+        guard !terminating, quitAfterDismissal == nil, cleanup == nil, addingToCleanup.isEmpty else { return }
+        draft?.clear()
+        draft = nil
+    }
+
     func openCleanup(_ category: CleanupCategory? = nil) {
         guard !terminating, quitAfterDismissal == nil, cleanup == nil, addingToCleanup.isEmpty else { return }
         let queue = cleanupDraft()
         let first = CleanupCategory.allCases.first { kind in queue.files.values.contains { $0.category == kind } }
         cleanup = CleanupSession(store: queue.store, category: category ?? first ?? .installers,
-                                 queued: Set(queue.files.values.map(\.id))) { [weak self] files in
-            guard let source = self?.source as? LiveDataSource else { return }
-            Task { await source.refreshAfterCleanup(files) }
-        }
+                                 queued: Set(queue.files.values.map(\.id)),
+                                 queuedFiles: Array(queue.files.values),
+                                 didChange: { [weak self] files in
+                                     guard let source = self?.source as? LiveDataSource else { return }
+                                     Task { await source.refreshAfterCleanup(files) }
+                                 },
+                                 beforeLoad: { [queue] in await queue.drainUnqueues() })
     }
 
     var showingCoverage = false
