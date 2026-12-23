@@ -89,34 +89,41 @@ public final class AlertEngine: Sendable {
             )
         }
 
-        var emitted: [AlertEvent] = []
+        let rulesById = Dictionary(rules.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        // Group rules by the trend-sample window they need so the common case
+        // (all non-burn-rate rules + 1h burn-rate rules) executes in a single FFI round-trip.
+        var grouped: [TimeWindow: [AlertRule]] = [:]
+        var windowOrder: [TimeWindow] = []
         for rule in rules {
-            let win = rule.window ?? .h1
-            let samples = (rule.kind == .burnRateSpike ? (trendPointsByWindow[win] ?? []) : []).map {
+            let win = rule.kind == .burnRateSpike ? (rule.window ?? .h1) : .h1
+            if grouped[win] == nil { windowOrder.append(win) }
+            grouped[win, default: []].append(rule)
+        }
+
+        var emitted: [AlertEvent] = []
+        for win in windowOrder {
+            guard let batch = grouped[win] else { continue }
+            let needsTrends = batch.contains { $0.kind == .burnRateSpike }
+            let samples = (needsTrends ? (trendPointsByWindow[win] ?? []) : []).map {
                 BloodAlertTrendSampleDTO(timestamp_epoch: toUs($0.timestamp), used_bytes: $0.usedBytes)
             }
-            let snoozeUs: Int64 = rule.snoozedUntil.map(toUs) ?? 0
-            let kindKey: String
-            switch rule.kind {
-            case .lowFreeSpace: kindKey = "lowFreeSpace"
-            case .burnRateSpike: kindKey = "burnRateSpike"
-            case .pathBudget: kindKey = "pathBudget"
-            case .softwareBudget: kindKey = "softwareBudget"
+            let ruleDTOs = batch.map { rule -> BloodAlertRuleDTO in
+                let ruleWin = rule.window ?? .h1
+                return BloodAlertRuleDTO(
+                    id: rule.id,
+                    title: rule.title,
+                    kind: rule.kind.bloodKey,
+                    threshold_bytes: rule.thresholdBytes,
+                    window_seconds: Int64(ruleWin.durationSeconds) * 1_000_000,
+                    window_label: ruleWin.displayLabel,
+                    target_match: rule.targetMatch ?? "",
+                    is_enabled: rule.isEnabled,
+                    cooldown_minutes: Int64(max(0, rule.cooldownMinutes)) * 1_000_000,
+                    snoozed_until_epoch: rule.snoozedUntil.map(toUs) ?? 0
+                )
             }
-            let ruleDTO = BloodAlertRuleDTO(
-                id: rule.id,
-                title: rule.title,
-                kind: kindKey,
-                threshold_bytes: rule.thresholdBytes,
-                window_seconds: Int64(win.durationSeconds) * 1_000_000,
-                window_label: win.displayLabel,
-                target_match: rule.targetMatch ?? "",
-                is_enabled: rule.isEnabled,
-                cooldown_minutes: Int64(max(0, rule.cooldownMinutes)) * 1_000_000,
-                snoozed_until_epoch: snoozeUs
-            )
             let req = BloodEvaluateAlertsReq(
-                rules: [ruleDTO],
+                rules: ruleDTOs,
                 container_ts: containerUs,
                 container_used: container.capacityInUseBytes,
                 container_free: container.strictFreeBytes,
@@ -130,9 +137,10 @@ public final class AlertEngine: Sendable {
                 dp_blood_evaluate_alerts_json(ptr, len, outLen)
             }) else { continue }
             for ev in results {
+                let rule = rulesById[ev.rule_id]
                 let value = ByteFormatting.decimalString(ev.observed_bytes)
                 let limit = ByteFormatting.decimalString(ev.threshold_bytes)
-                let winSuffix = rule.kind == .burnRateSpike ? " in \(win.displayLabel)" : ""
+                let winSuffix = rule?.kind == .burnRateSpike ? " in \((rule?.window ?? .h1).displayLabel)" : ""
                 let detail = "\(ev.is_active ? "Triggered" : "Recovered") at \(value)\(winSuffix) (threshold \(limit))."
                 emitted.append(AlertEvent(
                     ruleId: ev.rule_id,
@@ -146,5 +154,16 @@ public final class AlertEngine: Sendable {
             }
         }
         return emitted
+    }
+}
+
+private extension AlertRuleKind {
+    var bloodKey: String {
+        switch self {
+        case .lowFreeSpace: "lowFreeSpace"
+        case .burnRateSpike: "burnRateSpike"
+        case .pathBudget: "pathBudget"
+        case .softwareBudget: "softwareBudget"
+        }
     }
 }
