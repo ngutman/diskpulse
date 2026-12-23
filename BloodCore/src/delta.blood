@@ -9,14 +9,32 @@ pub fn compute_deltas(
     baseline: Vec<diskpulse_blood.models.DeltaBaselineEntry>,
     has_omitted: bool,
     omitted_bytes: i64,
+    has_baseline_cutoff: bool,
+    baseline_cutoff: i64,
     permission_limited_paths: Vec<str>,
     home: str,
     include_unchanged: bool
 ) -> Vec<diskpulse_blood.models.DeltaOutputEntry> {
     let missing = Map.new<str, i64>()
     let baseline_empty = baseline.is_empty()
+    let has_min = false
+    let min_retained: i64 = 0
     for b in baseline {
         missing.insert(b.id.clone(), b.bytes)
+        if b.bytes >= 0 && !b.id.starts_with("reconciliation:") {
+            if !has_min || b.bytes < min_retained {
+                min_retained = b.bytes
+                has_min = true
+            }
+        }
+    }
+
+    let cutoff: i64 = if has_baseline_cutoff {
+        if baseline_cutoff > 0 { baseline_cutoff } else { 0 }
+    } else if has_min && min_retained > 0 {
+        min_retained
+    } else {
+        0
     }
 
     let outside: i64 = 0
@@ -24,12 +42,19 @@ pub fn compute_deltas(
 
     for item in current {
         let recorded = missing.remove(item.id)
+        let is_estimated = false
         let prev: i64 = match recorded {
             .Some(v) => v,
             .None => {
                 if has_omitted {
-                    outside = outside + item.allocated_bytes
-                    item.allocated_bytes
+                    if item.id.starts_with("reconciliation:") || item.allocated_bytes <= cutoff {
+                        outside = outside + item.allocated_bytes
+                        item.allocated_bytes
+                    } else {
+                        outside = outside + cutoff
+                        is_estimated = true
+                        cutoff
+                    }
                 } else if baseline_empty {
                     item.allocated_bytes
                 } else {
@@ -45,6 +70,7 @@ pub fn compute_deltas(
                 previous_bytes: prev,
                 is_missing: false,
                 became_restricted: false,
+                is_estimated: is_estimated,
             })
         }
     }
@@ -56,6 +82,7 @@ pub fn compute_deltas(
             previous_bytes: omitted_bytes,
             is_missing: false,
             became_restricted: false,
+            is_estimated: false,
         })
     }
 
@@ -82,6 +109,7 @@ pub fn compute_deltas(
                 previous_bytes: prev,
                 is_missing: true,
                 became_restricted: restricted,
+                is_estimated: false,
             })
         }
     }
@@ -118,11 +146,35 @@ test "delta engine computes growth, disappearance and sorting" {
     base.push(diskpulse_blood.models.DeltaBaselineEntry { id: "~/gone", bytes: 900 })
 
     let lim = Vec.new<str>()
-    let out = compute_deltas(cur, base, false, 0, lim, "/Users/demo", false)
+    let out = compute_deltas(cur, base, false, 0, false, 0, lim, "/Users/demo", false)
     assert out.len() == 2u64
     assert out[0u64].id == "~/gone"
     assert out[0u64].delta_bytes == -900
     assert out[0u64].is_missing
     assert out[1u64].id == "~/a"
     assert out[1u64].delta_bytes == 400
+    assert !out[1u64].is_estimated
+}
+
+test "delta engine bounds new large items against truncated baseline cutoff" {
+    let cur = Vec.new<diskpulse_blood.models.DeltaInputItem>()
+    cur.push(diskpulse_blood.models.DeltaInputItem { id: "~/existing", allocated_bytes: 1000 })
+    cur.push(diskpulse_blood.models.DeltaInputItem { id: "~/cutoff-item", allocated_bytes: 200 })
+    cur.push(diskpulse_blood.models.DeltaInputItem { id: "~/small-omitted", allocated_bytes: 150 })
+    cur.push(diskpulse_blood.models.DeltaInputItem { id: "~/new-vm", allocated_bytes: 5000 })
+
+    let base = Vec.new<diskpulse_blood.models.DeltaBaselineEntry>()
+    base.push(diskpulse_blood.models.DeltaBaselineEntry { id: "~/existing", bytes: 1000 })
+    base.push(diskpulse_blood.models.DeltaBaselineEntry { id: "~/cutoff-item", bytes: 200 })
+
+    let lim = Vec.new<str>()
+    let out = compute_deltas(cur, base, true, 150, false, 0, lim, "/Users/demo", false)
+    assert out.len() == 2u64
+    assert out[0u64].id == "~/new-vm"
+    assert out[0u64].delta_bytes == 4800
+    assert out[0u64].previous_bytes == 200
+    assert out[0u64].is_estimated
+    assert out[1u64].id == "history:outside-baseline"
+    assert out[1u64].delta_bytes == 200
+    assert !out[1u64].is_estimated
 }

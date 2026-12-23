@@ -34,6 +34,8 @@ public enum DeltaEngine {
         let baseline: [Base]
         let has_omitted: Bool
         let omitted_bytes: Int64
+        let has_baseline_cutoff: Bool
+        let baseline_cutoff: Int64
         let permission_limited_paths: [String]
         let home: String
         let include_unchanged: Bool
@@ -45,6 +47,100 @@ public enum DeltaEngine {
         let previous_bytes: Int64
         let is_missing: Bool
         let became_restricted: Bool
+        let is_estimated: Bool
+    }
+
+    static let opaquePackageSuffixes = [
+        ".app", ".framework", ".photoslibrary", ".xcodeproj", ".xcarchive",
+        ".bundle", ".kext", ".plugin", ".pvm", ".vmwarevm", ".sparsebundle"
+    ]
+
+    static func isOpaquePackageName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return opaquePackageSuffixes.contains { lower.hasSuffix($0) }
+    }
+
+    private static func normalizedForComparison(_ path: String, home: String) -> String {
+        var value = path
+        if value == "~" { value = home }
+        else if value.hasPrefix("~/") { value = home + String(value.dropFirst()) }
+        if value.hasPrefix("/System/Volumes/Data/") {
+            value = String(value.dropFirst("/System/Volumes/Data".count))
+        } else if value == "/System/Volumes/Data" {
+            value = "/"
+        }
+        while value.count > 1 && value.hasSuffix("/") { value.removeLast() }
+        return value.lowercased()
+    }
+
+    private static func isUnder(_ path: String, _ ancestor: String) -> Bool {
+        path == ancestor || (ancestor == "/" ? path.hasPrefix("/") : path.hasPrefix(ancestor + "/"))
+    }
+
+    /// Reconciles historical baseline descendants (e.g. `.../Foo.app.bundle/Contents/Frameworks/Bar.framework`)
+    /// into a current whole-package row (`.../Foo.app.bundle`) when scanner granularity changed across snapshots.
+    private static func reconcileOpaquePackageBaseline(
+        current: [ClassifiedItem],
+        baseline: [String: Int64],
+        permissionLimitedPaths: [PermissionLimitedEntry],
+        home: String
+    ) -> [String: Int64] {
+        guard !baseline.isEmpty, !current.isEmpty else { return baseline }
+        let currentIds = Set(current.map(\.id))
+        let candidatePackages = current.filter { item in
+            item.isDirectory != false
+                && !item.isRemainder
+                && item.purpose != .unattributed
+                && (item.id.hasPrefix("/") || item.id.hasPrefix("~/"))
+                && isOpaquePackageName((item.id as NSString).lastPathComponent)
+        }
+        guard !candidatePackages.isEmpty else { return baseline }
+
+        let candidateIds = Set(candidatePackages.map(\.id))
+        var hasDescendant = Set<String>()
+        for id in currentIds {
+            var ancestor = (id as NSString).deletingLastPathComponent
+            while !ancestor.isEmpty && ancestor != "/" && ancestor != "~" && ancestor != id {
+                if candidateIds.contains(ancestor) { hasDescendant.insert(ancestor) }
+                let next = (ancestor as NSString).deletingLastPathComponent
+                if next == ancestor { break }
+                ancestor = next
+            }
+        }
+        let eligiblePackages = candidateIds.subtracting(hasDescendant)
+        guard !eligiblePackages.isEmpty else { return baseline }
+
+        let limitedNorm = permissionLimitedPaths.map { normalizedForComparison($0.path, home: home) }
+        var reconciled: [String: Int64] = [:]
+        reconciled.reserveCapacity(baseline.count)
+
+        for (baseId, baseBytes) in baseline {
+            if currentIds.contains(baseId) {
+                reconciled[baseId, default: 0] += baseBytes
+                continue
+            }
+            let normBase = normalizedForComparison(baseId, home: home)
+            let touchesLimited = limitedNorm.contains { isUnder(normBase, $0) || isUnder($0, normBase) }
+            if !touchesLimited {
+                var ancestor = (baseId as NSString).deletingLastPathComponent
+                var matched: String?
+                while !ancestor.isEmpty && ancestor != "/" && ancestor != "~" && ancestor != baseId {
+                    if eligiblePackages.contains(ancestor) {
+                        matched = ancestor
+                        break
+                    }
+                    let next = (ancestor as NSString).deletingLastPathComponent
+                    if next == ancestor { break }
+                    ancestor = next
+                }
+                if let matched {
+                    reconciled[matched, default: 0] += baseBytes
+                    continue
+                }
+            }
+            reconciled[baseId, default: 0] += baseBytes
+        }
+        return reconciled
     }
 
     public static func computeDeltas(
@@ -55,13 +151,26 @@ public enum DeltaEngine {
         permissionLimitedPaths: [PermissionLimitedEntry] = [],
         includeUnchanged: Bool = true
     ) -> [DeltaEntry] {
+        let home = NSHomeDirectory()
+        // Compute truncated-baseline cutoff from the ORIGINAL retained baseline before any package rollup.
+        let originalCutoff: Int64? = omittedBytes == nil ? nil : baseline.compactMap { id, bytes -> Int64? in
+            bytes >= 0 && !id.hasPrefix("reconciliation:") ? bytes : nil
+        }.min()
+        let effectiveBaseline = reconcileOpaquePackageBaseline(
+            current: current,
+            baseline: baseline,
+            permissionLimitedPaths: permissionLimitedPaths,
+            home: home
+        )
         let req = BloodDeltaReq(
             current: current.map { .init(id: $0.id, allocated_bytes: $0.allocatedBytes) },
-            baseline: baseline.map { .init(id: $0.key, bytes: $0.value) },
+            baseline: effectiveBaseline.map { .init(id: $0.key, bytes: $0.value) },
             has_omitted: omittedBytes != nil,
             omitted_bytes: omittedBytes ?? 0,
+            has_baseline_cutoff: originalCutoff != nil,
+            baseline_cutoff: originalCutoff ?? 0,
             permission_limited_paths: permissionLimitedPaths.map(\.path),
-            home: NSHomeDirectory(),
+            home: home,
             include_unchanged: includeUnchanged
         )
         let rows: [BloodDeltaOut] = (try? BloodRuntime.invokeJSON(req) { ptr, len, outLen in
@@ -71,7 +180,8 @@ public enum DeltaEngine {
         let itemsById = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return rows.map { row in
             if let existing = itemsById[row.id] {
-                return DeltaEntry(item: existing, window: window, deltaBytes: row.delta_bytes, previousBytes: row.previous_bytes)
+                return DeltaEntry(item: existing, window: window, deltaBytes: row.delta_bytes,
+                                  previousBytes: row.previous_bytes, isEstimated: row.is_estimated)
             }
             if row.id == "history:outside-baseline" {
                 let item = ClassifiedItem(

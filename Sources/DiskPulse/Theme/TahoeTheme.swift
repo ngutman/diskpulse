@@ -138,12 +138,15 @@ struct Choices<Option: Hashable>: View {
 struct DeltaBadge: View {
     let bytes: Int64
     var windowLabel: String?
+    var isEstimated = false
+    var isNeutral = false
     @Environment(\.tahoe) private var t
 
     var body: some View {
-        let color = t.delta(bytes)
+        let color = isNeutral ? t.sub : t.delta(bytes)
         let arrow = bytes == 0 ? "" : bytes > 0 ? "▲ " : "▼ "
-        let value = ByteFormatting.signedDeltaString(bytes)
+        let prefix = isEstimated && bytes > 0 ? "≥ " : ""
+        let value = prefix + ByteFormatting.signedDeltaString(bytes)
         Text(windowLabel.map { "\(arrow)\(value) in \($0)" } ?? value)
             .font(.system(size: 11.5, weight: .semibold)).monospacedDigit().lineLimit(1)
             .foregroundStyle(color).padding(.horizontal, 8).padding(.vertical, 4)

@@ -40,6 +40,19 @@ enum DashboardTab: String, CaseIterable {
     case changed = "What Changed", explore = "Explore", trends = "Trends", alerts = "Alerts"
 }
 
+enum MoverFilter: String, CaseIterable {
+    case all = "All"
+    case grew = "Grew"
+    case shrank = "Shrank"
+    case missing = "Missing"
+}
+
+enum MoverSort: String, CaseIterable {
+    case largestChange = "Largest change"
+    case onDiskSize = "On-disk size"
+    case name = "Name"
+}
+
 enum MenuBarReadout: String, CaseIterable {
     case iconOnly = "Icon Only"
     case compact = "Icon + Free"
@@ -146,6 +159,8 @@ enum ScanPacing: String, CaseIterable {
     var mode: ExploreVisualMode = .list
     var filters: [ExploreFilter] = []
     var query = ""
+    var moverFilter: MoverFilter = .all
+    var moverSort: MoverSort = .largestChange
     var selectedMover: String?
     var selectedGroup: String?
     private var terminating = false
@@ -399,6 +414,81 @@ enum ScanPacing: String, CaseIterable {
 
     var topMovers: [DeltaEntry] { inventory.topMovers }
     var accountingAdjustments: [DeltaEntry] { inventory.accountingAdjustments }
+
+    var presentMovers: [DeltaEntry] {
+        sortMovers(topMovers.filter { !$0.isAbsentFromLatestScan }, preferGrowth: net >= 0)
+    }
+
+    var missingMovers: [DeltaEntry] {
+        sortMovers(topMovers.filter { $0.isAbsentFromLatestScan }, preferGrowth: false)
+    }
+
+    var filteredMovers: [DeltaEntry] {
+        switch moverFilter {
+        case .all:
+            return presentMovers
+        case .grew:
+            return sortMovers(topMovers.filter { !$0.isAbsentFromLatestScan && $0.deltaBytes > 0 }, preferGrowth: true)
+        case .shrank:
+            return sortMovers(topMovers.filter { !$0.isAbsentFromLatestScan && $0.deltaBytes < 0 }, preferGrowth: false)
+        case .missing:
+            return missingMovers
+        }
+    }
+
+    /// Popover shows up to 5 present movers, prioritizing entries matching the sign of `net`
+    /// so a positive net header leads with growth rather than negative drops.
+    var popoverMovers: [DeltaEntry] {
+        let present = topMovers.filter { !$0.isAbsentFromLatestScan }
+        let preferGrowth = net >= 0
+        let primary = present.filter { preferGrowth ? $0.deltaBytes > 0 : $0.deltaBytes < 0 }
+        let secondary = present.filter { preferGrowth ? $0.deltaBytes < 0 : $0.deltaBytes > 0 }
+        return Array((primary + secondary).prefix(5))
+    }
+
+    func selectMoverFromPopover(_ entry: DeltaEntry) {
+        selectedMover = entry.id
+        let visible = switch moverFilter {
+        case .all: !entry.isAbsentFromLatestScan
+        case .grew: !entry.isAbsentFromLatestScan && entry.deltaBytes > 0
+        case .shrank: !entry.isAbsentFromLatestScan && entry.deltaBytes < 0
+        case .missing: entry.isAbsentFromLatestScan
+        }
+        if !visible { moverFilter = entry.isAbsentFromLatestScan ? .missing : .all }
+    }
+
+    private func sortMovers(_ entries: [DeltaEntry], preferGrowth: Bool) -> [DeltaEntry] {
+        switch moverSort {
+        case .largestChange:
+            return entries.sorted { a, b in
+                let aMatches = preferGrowth ? (a.deltaBytes > 0) : (a.deltaBytes < 0)
+                let bMatches = preferGrowth ? (b.deltaBytes > 0) : (b.deltaBytes < 0)
+                if aMatches != bMatches { return aMatches }
+                if a.deltaBytes.magnitude != b.deltaBytes.magnitude {
+                    return a.deltaBytes.magnitude > b.deltaBytes.magnitude
+                }
+                if a.item.allocatedBytes != b.item.allocatedBytes {
+                    return a.item.allocatedBytes > b.item.allocatedBytes
+                }
+                return a.id < b.id
+            }
+        case .onDiskSize:
+            return entries.sorted { a, b in
+                if a.item.allocatedBytes != b.item.allocatedBytes {
+                    return a.item.allocatedBytes > b.item.allocatedBytes
+                }
+                if a.deltaBytes.magnitude != b.deltaBytes.magnitude {
+                    return a.deltaBytes.magnitude > b.deltaBytes.magnitude
+                }
+                return a.id < b.id
+            }
+        case .name:
+            return entries.sorted { a, b in
+                let cmp = a.item.name.localizedCaseInsensitiveCompare(b.item.name)
+                return cmp == .orderedSame ? a.id < b.id : cmp == .orderedAscending
+            }
+        }
+    }
     func netChange(since start: Date) -> TrendNetChange? {
         DeltaEngine.computeNetChange(
             trendPoints: source.trendPoints,

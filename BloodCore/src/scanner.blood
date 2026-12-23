@@ -353,7 +353,7 @@ fn walk_dir(
     }
 
     let prefix = if path == "/" { "/" } else { "${path}/" }
-    let opaque = depth > 0 && is_opaque_package(name)
+    let opaque = is_opaque_package(name)
     let detail = !opaque && depth < state.max_detail_depth
     let cleanup_dir = is_cleanup_folder(path)
     let first_node_count = state.nodes.len()

@@ -121,5 +121,22 @@ final class BloodCoreTests: XCTestCase {
         let rootNode = summary.nodes.first { $0.path == root.path }
         XCTAssertLessThan(rootNode?.allocatedBytes ?? 0, 65_536,
                           "Opaque .app bundle bytes must not spill into root remainder")
+
+        // Incremental scan rooted directly at the opaque bundle must match full scan parity
+        var incOpts = FileScanOptions(
+            rootPath: appPath,
+            volumeName: "Data",
+            maxDetailDepth: 5,
+            minSeparateNodeBytes: 65_536,
+            maxTrackedLargeFiles: 10,
+            excludedPrefixes: [],
+            throttleIO: false
+        )
+        incOpts.parallelize = false
+        let incSummary = try await FastFileScanner().scan(options: incOpts)
+        XCTAssertEqual(incSummary.nodes.count, 1, "Incremental scan rooted at an opaque bundle must emit only the bundle node")
+        XCTAssertEqual(incSummary.nodes.first?.path, appPath)
+        XCTAssertEqual(incSummary.nodes.first?.displayName, "SampleApp.app")
+        XCTAssertGreaterThanOrEqual(incSummary.nodes.first?.allocatedBytes ?? 0, 262_144)
     }
 }

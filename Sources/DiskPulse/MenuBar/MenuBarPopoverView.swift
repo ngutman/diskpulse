@@ -198,26 +198,24 @@ struct MenuBarPopoverView: View {
                 Choices(options: TimeWindow.toolbarWindows,
                         selection: $model.window, pills: true) { $0.rawValue }
             }.padding(.horizontal, 15).frame(height: 38)
-            let movers = model.topMovers
+            let movers = model.popoverMovers
             if movers.isEmpty {
                 Text("No changes yet").foregroundStyle(t.sub).padding()
             }
-            ForEach(movers.prefix(5)) { entry in
+            ForEach(movers) { entry in
                 Button {
-                    model.selectedMover = entry.id
+                    model.selectMoverFromPopover(entry)
                     show(.changed)
                 } label: {
                     HStack(spacing: 9) {
                         Capsule().fill(t.category(entry.item.purpose)).frame(width: 5, height: 23)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(entry.item.name).font(.system(size: 12.5, weight: .semibold))
-                            Text(entry.isAbsentFromLatestScan
-                                 ? "Not in latest scan"
-                                 : ByteFormatting.decimalString(entry.item.allocatedBytes) + " · " + entry.item.software)
+                            Text(ByteFormatting.decimalString(entry.item.allocatedBytes) + " · " + entry.item.software)
                                 .font(.system(size: 11)).foregroundStyle(t.sub)
                         }.lineLimit(1)
                         Spacer()
-                        DeltaBadge(bytes: entry.deltaBytes)
+                        DeltaBadge(bytes: entry.deltaBytes, isEstimated: entry.isEstimated)
                     }.padding(.horizontal, 15).frame(height: 42).contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
