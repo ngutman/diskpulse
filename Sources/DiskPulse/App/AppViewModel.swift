@@ -399,7 +399,19 @@ enum ScanPacing: String, CaseIterable {
 
     var topMovers: [DeltaEntry] { inventory.topMovers }
     var accountingAdjustments: [DeltaEntry] { inventory.accountingAdjustments }
-    var net: Int64 { inventory.net }
+    func netChange(since start: Date) -> TrendNetChange? {
+        DeltaEngine.computeNetChange(
+            trendPoints: source.trendPoints,
+            annotations: source.trendAnnotations,
+            since: start,
+            asOf: source.snapshot.timestamp
+        )
+    }
+
+    var net: Int64 {
+        let start = source.snapshot.timestamp.addingTimeInterval(-window.durationSeconds)
+        return netChange(since: start)?.deltaBytes ?? inventory.net
+    }
     var capacityGroups: [StorageGroup] { inventory.capacityGroups }
     var filteredExploreItems: [ClassifiedItem] { exploration.items }
     var exploreGroups: [StorageGroup] { exploration.groups }

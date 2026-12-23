@@ -117,14 +117,82 @@ final class TrendHistoryTests: XCTestCase {
         let week = TimeWindow.d7.durationSeconds
         let points = [point(300, 100), point(week, 105)]
         let notes = [note(-1, 10, 110), note(0, 8, 118), note(60, -18, 100)]
-        let history = TrendHistory(samples: points, notes: Array(notes.dropFirst()))
-        let first = try XCTUnwrap(history.readings.first)
-        let last = try XCTUnwrap(history.readings.last)
+        let change = try XCTUnwrap(DeltaEngine.computeNetChange(
+            trendPoints: points, annotations: Array(notes.dropFirst()),
+            since: start, asOf: start.addingTimeInterval(week)
+        ))
         let metrics = DeltaEngine.computeTrendMetrics(trendPoints: points, deltas7d: [], strictFreeBytes: 395 * gb,
                                                       annotations: notes)
-        XCTAssertEqual(last.bytes - first.bytes, -13 * gb)
-        XCTAssertEqual(metrics.netChangeBytes, last.bytes - first.bytes)
-        XCTAssertNil(metrics.estimatedRunwayDays)
+        // Opening-slice median ignores the brief 118 GB spike at t=0 and anchors to 100 GB.
+        XCTAssertEqual(change.baselineBytes, 100 * gb)
+        XCTAssertEqual(change.deltaBytes, 5 * gb)
+        XCTAssertEqual(metrics.netChangeBytes, change.deltaBytes)
+        XCTAssertEqual(metrics.estimatedRunwayDays ?? 0, 395.0 / 5.0 * 7.0, accuracy: 0.01)
+    }
+
+    func testOpeningSpikeAtWindowBoundaryDoesNotFlipNetChange() throws {
+        // Reproduces a 24h window that starts mid-spike (~890 GB), settles to 837 GB
+        // overnight with hourly spikes, then rises permanently to 875 GB.
+        let day = TimeWindow.h24.durationSeconds
+        var points: [TrendPoint] = [
+            point(0, 890),
+            point(20, 888),
+            point(45, 837)
+        ]
+        for minute in 2...14 {
+            points.append(point(Double(minute) * 60, 837))
+        }
+        points.append(point(14 * 3600, 837))
+        points.append(point(14 * 3600 + 60, 875))
+        points.append(point(day, 875))
+
+        let change = try XCTUnwrap(DeltaEngine.computeNetChange(
+            trendPoints: points, since: start, asOf: start.addingTimeInterval(day)
+        ))
+        XCTAssertEqual(change.baselineBytes, 837 * gb)
+        XCTAssertEqual(change.latestBytes, 875 * gb)
+        XCTAssertEqual(change.deltaBytes, 38 * gb)
+    }
+
+    func testRecentChangeAtWindowEndIsReflectedImmediately() throws {
+        let day = TimeWindow.h24.durationSeconds
+        let points = (0..<10).map { point(Double($0) * 60, 500) }
+            + [point(day - 60, 500), point(day, 480)]
+        let change = try XCTUnwrap(DeltaEngine.computeNetChange(
+            trendPoints: points, since: start, asOf: start.addingTimeInterval(day)
+        ))
+        XCTAssertEqual(change.baselineBytes, 500 * gb)
+        XCTAssertEqual(change.latestBytes, 480 * gb)
+        XCTAssertEqual(change.deltaBytes, -20 * gb)
+    }
+
+    func testSparseOrSingleReadingNetChangeFallback() throws {
+        XCTAssertNil(DeltaEngine.computeNetChange(trendPoints: [point(0, 100)], since: start))
+        let pair = try XCTUnwrap(DeltaEngine.computeNetChange(
+            trendPoints: [point(0, 100), point(3600, 112)], since: start, asOf: start.addingTimeInterval(3600)
+        ))
+        XCTAssertEqual(pair.baselineBytes, 100 * gb)
+        XCTAssertEqual(pair.deltaBytes, 12 * gb)
+    }
+
+    @MainActor
+    func testViewModelTopBarAndTrendsShareSingleNetChangeSource() throws {
+        let demo = DemoDataSource()
+        let model = AppViewModel(source: demo)
+        for window in [TimeWindow.h2, .h24, .d7] {
+            model.window = window
+            let start = demo.snapshot.timestamp.addingTimeInterval(-window.durationSeconds)
+            let expected = try XCTUnwrap(model.netChange(since: start)).deltaBytes
+            XCTAssertEqual(model.net, expected)
+            if window == .d7 {
+                let metrics = DeltaEngine.computeTrendMetrics(
+                    trendPoints: demo.trendPoints, deltas7d: demo.deltas[.d7] ?? [],
+                    strictFreeBytes: demo.snapshot.strictFreeBytes,
+                    annotations: demo.trendAnnotations, asOf: demo.snapshot.timestamp
+                )
+                XCTAssertEqual(metrics.netChangeBytes, expected)
+            }
+        }
     }
 
     func testPinnedPartialReturnStillSelectsTheSpikeAfterMerging() throws {

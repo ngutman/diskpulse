@@ -19,6 +19,7 @@ struct CapacityBarView: View {
                     Text("of \(ByteFormatting.decimalString(snapshot.capacityCeilingBytes)) · \(ByteFormatting.decimalString(snapshot.strictFreeBytes)) free")
                         .font(.system(size: 13))
                     DeltaBadge(bytes: model.net, windowLabel: model.windowLabel)
+                        .help("Net change from the opening baseline to the latest reading")
                     Spacer(minLength: 4)
                     HStack(spacing: 4) {
                         Text("Purgeable")

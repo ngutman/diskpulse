@@ -1,6 +1,23 @@
 import DiskPulseBloodC
 import Foundation
 
+public struct TrendNetChange: Equatable, Sendable {
+    public let baselineBytes: Int64
+    public let latestBytes: Int64
+    public let deltaBytes: Int64
+    public let start: Date
+    public let end: Date
+    public var elapsed: TimeInterval { max(0, end.timeIntervalSince(start)) }
+
+    public init(baselineBytes: Int64, latestBytes: Int64, start: Date, end: Date) {
+        self.baselineBytes = baselineBytes
+        self.latestBytes = latestBytes
+        self.deltaBytes = latestBytes - baselineBytes
+        self.start = start
+        self.end = end
+    }
+}
+
 public struct TrendMetrics: Sendable {
     public let netChangeBytes: Int64
     public let hasHistory: Bool
@@ -178,25 +195,95 @@ public enum DeltaEngine {
         return build(entries, depth: 0, parent: "")
     }
 
+    /// Single source of truth for container net usage change over `[cutoff, asOf]`.
+    /// Anchors the start to the median of readings in a short opening slice so a brief
+    /// spike at the window boundary does not flip the delta, while keeping the end at
+    /// the latest reading so real recent changes appear immediately.
+    public static func computeNetChange(trendPoints: [TrendPoint], annotations: [TrendAnnotation] = [],
+                                        since cutoff: Date, asOf: Date? = nil,
+                                        openingSliceSeconds: TimeInterval? = nil) -> TrendNetChange? {
+        var samples = trendPoints.filter { $0.timestamp >= cutoff }
+            .map { (timestamp: $0.timestamp, bytes: $0.usedBytes) }
+        samples.sort { $0.timestamp < $1.timestamp }
+        var readings: [(timestamp: Date, bytes: Int64)] = []
+        readings.reserveCapacity(samples.count)
+        for sample in samples {
+            if let last = readings.last, last.timestamp == sample.timestamp {
+                readings[readings.count - 1] = sample
+            } else {
+                readings.append(sample)
+            }
+        }
+        // Merge compacted annotation readings that no longer have a matching volume poll.
+        let pollTimestamps = readings.map(\.timestamp)
+        var extras: [(timestamp: Date, bytes: Int64)] = []
+        for mark in annotations where mark.timestamp >= cutoff {
+            guard let bytes = mark.usedBytes else { continue }
+            if !hasExactSample(near: mark.timestamp, in: pollTimestamps) {
+                extras.append((mark.timestamp, bytes))
+            }
+        }
+        if !extras.isEmpty {
+            readings.append(contentsOf: extras)
+            readings.sort { $0.timestamp < $1.timestamp }
+        }
+        guard readings.count >= 2, let first = readings.first, let last = readings.last else { return nil }
+        let elapsed = last.timestamp.timeIntervalSince(first.timestamp)
+        guard elapsed > 0 else { return nil }
+
+        let span = max(elapsed, (asOf ?? last.timestamp).timeIntervalSince(cutoff))
+        let slice = min(openingSliceSeconds ?? defaultOpeningSlice(forSpan: span), elapsed * 0.25)
+        let sliceEnd = first.timestamp.addingTimeInterval(slice)
+        let opening = readings.dropLast().prefix { $0.timestamp <= sliceEnd }
+        let baseline: Int64
+        if opening.count >= 3 {
+            let sorted = opening.map(\.bytes).sorted()
+            let mid = sorted.count / 2
+            baseline = sorted.count.isMultiple(of: 2)
+                ? sorted[mid - 1] + (sorted[mid] - sorted[mid - 1]) / 2
+                : sorted[mid]
+        } else {
+            baseline = first.bytes
+        }
+        return TrendNetChange(baselineBytes: baseline, latestBytes: last.bytes,
+                              start: first.timestamp, end: last.timestamp)
+    }
+
+    private static func defaultOpeningSlice(forSpan span: TimeInterval) -> TimeInterval {
+        switch span {
+        case (14 * 86_400)...: return 4 * 3600
+        case (3 * 86_400)...:  return 3600
+        case (6 * 3600)...:    return 900
+        case 3600...:          return 300
+        default:               return 120
+        }
+    }
+
+    private static func hasExactSample(near target: Date, in sorted: [Date]) -> Bool {
+        guard !sorted.isEmpty else { return false }
+        var low = 0, high = sorted.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if sorted[mid] < target { low = mid + 1 } else { high = mid }
+        }
+        if low < sorted.count, abs(sorted[low].timeIntervalSince(target)) < 0.001 { return true }
+        if low > 0, abs(sorted[low - 1].timeIntervalSince(target)) < 0.001 { return true }
+        return false
+    }
+
     public static func computeTrendMetrics(trendPoints: [TrendPoint], deltas7d: [DeltaEntry], strictFreeBytes: Int64,
                                            annotations: [TrendAnnotation] = [], asOf: Date? = nil) -> TrendMetrics {
-        // After compaction an annotation may be the first or last APFS measurement
-        // in the chart. Use that same interval for the seven-day net and runway.
-        let lastPoll = trendPoints.max { $0.timestamp < $1.timestamp }
-        let lastMark = annotations.lazy.filter { $0.usedBytes != nil }.max { $0.timestamp < $1.timestamp }
-        let end = max(lastPoll?.timestamp ?? .distantPast, lastMark?.timestamp ?? .distantPast)
-        let cutoff = (asOf ?? end).addingTimeInterval(-TimeWindow.d7.durationSeconds)
-        var first = trendPoints.lazy.filter { $0.timestamp >= cutoff }.min { $0.timestamp < $1.timestamp }
-            .map { (time: $0.timestamp, bytes: $0.usedBytes) }
-        for mark in annotations where mark.timestamp >= cutoff && mark.timestamp < (first?.time ?? .distantFuture) {
-            if let bytes = mark.usedBytes { first = (mark.timestamp, bytes) }
-        }
-        let latest = lastPoll?.timestamp == end ? lastPoll?.usedBytes : lastMark?.usedBytes
-        let net = first.map { (latest ?? $0.bytes) - $0.bytes } ?? 0
-        let elapsed = first.map { end.timeIntervalSince($0.time) } ?? 0
+        let lastPoll = trendPoints.max { $0.timestamp < $1.timestamp }?.timestamp
+        let lastMark = annotations.lazy.filter { $0.usedBytes != nil }.max { $0.timestamp < $1.timestamp }?.timestamp
+        let reference = asOf ?? max(lastPoll ?? .distantPast, lastMark ?? .distantPast)
+        let cutoff = reference.addingTimeInterval(-TimeWindow.d7.durationSeconds)
+        let change = computeNetChange(trendPoints: trendPoints, annotations: annotations,
+                                      since: cutoff, asOf: reference)
+        let net = change?.deltaBytes ?? 0
+        let elapsed = change?.elapsed ?? 0
         let fastest = deltas7d.filter { $0.deltaBytes > 0 && $0.item.purpose != .unattributed }.max { $0.deltaBytes < $1.deltaBytes }
         let days = net > 0 && elapsed >= 6 * 3600 ? Double(max(0, strictFreeBytes)) / Double(net) * elapsed / 86_400 : nil
-        return TrendMetrics(netChangeBytes: net, hasHistory: elapsed > 0, fastestGrowerName: fastest?.item.name,
+        return TrendMetrics(netChangeBytes: net, hasHistory: change != nil, fastestGrowerName: fastest?.item.name,
                             fastestGrowerDeltaBytes: fastest?.deltaBytes ?? 0, estimatedRunwayDays: days)
     }
 
