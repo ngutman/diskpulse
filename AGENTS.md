@@ -10,8 +10,10 @@ Deep architecture and accounting notes live in `ARCHITECTURE.md` — read it bef
 - `Sources/DiskPulse/` — Native Tahoe Glass UI (`Dashboard/`, `Components/`, `MenuBar/`, `Theme/`, `App/`). Menu-bar-only by default (`LSUIElement = true`, optional Dock toggle in Settings).
 - `Tests/DiskPulseTests/` — Unit, integration, regression, Bombadil stateful fuzz (`BombadilFuzzTests.swift`), and Settings fuzz (`SettingsFuzzTests.swift`).
 - `scripts/check.sh` — Canonical pre-commit and release verification gate.
-- `scripts/bundle-app.sh` — Builds, generates `AppIcon.icns`, assembles `dist/DiskPulse.app`, and signs with Keychain `Developer ID Application` (supports `--universal` and `--notarize-sign`).
-- `scripts/release.sh` — Runs gates, builds universal `DiskPulse.app`, signs, notarizes & staples `.app` + `.dmg` + `.zip`, and writes `SHA256SUMS.txt`.
+- `scripts/changelog.sh` — Changelog CLI (`draft`, `release`, `read`, `check`) managing `CHANGELOG.md` and `Resources/Info.plist` version bumps.
+- `scripts/bundle-app.sh` — Builds, generates `AppIcon.icns`, assembles `dist/DiskPulse.app`, and signs with Keychain `Developer ID Application` (supports `--notarize-sign`).
+- `scripts/release.sh` — Validates `CHANGELOG.md` + `Info.plist`, runs gates, builds Apple Silicon `DiskPulse.app`, signs, notarizes & staples `.app` + `.dmg` + `.zip`, and writes `SHA256SUMS.txt` + `RELEASE_NOTES.md` (supports `--dry-run`).
+- `docs/RELEASING.md` — End-to-end changelog and release runbook.
 - `Resources/Info.plist` — Bundle metadata (`LSUIElement`, usage descriptions).
 
 ## Canonical Commands
@@ -32,10 +34,15 @@ swift test --filter SettingsFuzzTests
 # 5. Full release gate (required before UI/app/entitlement handoffs & releases)
 ./scripts/check.sh --release
 
-# 6. Universal signed & notarized release artifacts (.dmg, .zip, SHA256SUMS.txt)
-./scripts/release.sh 0.1.0
+# 6. Prepare changelog + bump Info.plist for a release (required before release.sh)
+./scripts/changelog.sh draft 0.4.0 > /tmp/dp-notes.md
+./scripts/changelog.sh release 0.4.0 --notes-file /tmp/dp-notes.md
 
-# 6. Headless demo / screenshot verification (no live disk scan)
+# 7. Signed & notarized release artifacts (.dmg, .zip, SHA256SUMS.txt, RELEASE_NOTES.md)
+./scripts/release.sh 0.4.0 --dry-run
+./scripts/release.sh 0.4.0
+
+# 8. Headless demo / screenshot verification (no live disk scan)
 ./dist/DiskPulse.app/Contents/MacOS/DiskPulse --demo
 ./dist/DiskPulse.app/Contents/MacOS/DiskPulse --render-screenshots /tmp/dp-screens
 ```
@@ -50,6 +57,7 @@ swift test --filter SettingsFuzzTests
 4. **Never claim tests pass unless you ran them after your final edit.** Quote exact test counts and command outcomes.
 5. **Clean up processes and temp artifacts.** Kill stray test/demo `DiskPulse` processes and remove `/tmp/dp-*` scratch outputs if created.
 6. **Never use `swift run` to test app-bundle-only APIs** (`UNUserNotificationCenter`, `SMAppService`, TCC signing). Always bundle via `./scripts/bundle-app.sh`.
+7. **Always update `CHANGELOG.md` when releasing a version.** Run `./scripts/changelog.sh release <version>` (or finalize a dated `## [X.Y.Z] — YYYY-MM-DD` section with no `## [Unreleased]` remaining and verify with `./scripts/changelog.sh check --version <version>`) before running `./scripts/release.sh` or tagging `v<version>`. See `docs/RELEASING.md`.
 
 ## Non-Negotiable Invariants
 
