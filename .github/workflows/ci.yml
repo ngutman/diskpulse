@@ -20,6 +20,20 @@ jobs:
       - name: Ensure ripgrep is available
         run: command -v rg >/dev/null || brew install ripgrep
 
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Test & build Blood core static library
+        run: |
+          cd Experimental/BloodCore
+          blood check
+          blood test
+          mkdir -p build
+          blood build diskpulse_blood --release --emit staticlib --emit-header build/diskpulse_blood.h -o build/libdiskpulse_blood.a
+
       - name: Run verification gates & full test suite
         run: ./scripts/check.sh --fast
 
