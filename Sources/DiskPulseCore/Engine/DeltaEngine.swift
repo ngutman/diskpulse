@@ -75,7 +75,7 @@ public enum DeltaEngine {
                 allocatedBytes: 0,
                 logicalBytes: 0,
                 purpose: restricted ? .unattributed : .otherData,
-                software: restricted ? "Permission changed" : "Previous snapshot",
+                software: restricted ? "Permission changed" : "Not in latest scan",
                 location: restricted ? "Coverage" : "Previous snapshot",
                 cleanup: .unclassified,
                 volume: "Unknown",
@@ -88,7 +88,8 @@ public enum DeltaEngine {
                 flags: restricted ? [.permissionLimited] : [],
                 attribution: ProcessAttribution(confidence: .shortLivedUnknown,
                                                 ownerLabel: restricted ? "Permission limited" : "Previous snapshot"))
-            return DeltaEntry(item: item, window: window, deltaBytes: row.delta_bytes, previousBytes: row.previous_bytes)
+            return DeltaEntry(item: item, window: window, deltaBytes: row.delta_bytes, previousBytes: row.previous_bytes,
+                              isAbsentFromLatestScan: !restricted)
         }
     }
 

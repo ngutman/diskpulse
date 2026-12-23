@@ -483,12 +483,33 @@ public struct DeltaEntry: Codable, Sendable, Identifiable, Hashable {
     public let window: TimeWindow
     public let deltaBytes: Int64
     public let previousBytes: Int64
+    public let isAbsentFromLatestScan: Bool
 
-    public init(item: ClassifiedItem, window: TimeWindow, deltaBytes: Int64, previousBytes: Int64) {
+    private enum CodingKeys: String, CodingKey {
+        case item, window, deltaBytes, previousBytes, isAbsentFromLatestScan
+    }
+
+    public init(
+        item: ClassifiedItem,
+        window: TimeWindow,
+        deltaBytes: Int64,
+        previousBytes: Int64,
+        isAbsentFromLatestScan: Bool = false
+    ) {
         self.item = item
         self.window = window
         self.deltaBytes = deltaBytes
         self.previousBytes = previousBytes
+        self.isAbsentFromLatestScan = isAbsentFromLatestScan
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        item = try c.decode(ClassifiedItem.self, forKey: .item)
+        window = try c.decode(TimeWindow.self, forKey: .window)
+        deltaBytes = try c.decode(Int64.self, forKey: .deltaBytes)
+        previousBytes = try c.decode(Int64.self, forKey: .previousBytes)
+        isAbsentFromLatestScan = try c.decodeIfPresent(Bool.self, forKey: .isAbsentFromLatestScan) ?? false
     }
 }
 
