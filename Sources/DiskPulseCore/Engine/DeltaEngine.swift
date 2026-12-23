@@ -77,6 +77,19 @@ public enum DeltaEngine {
         path == ancestor || (ancestor == "/" ? path.hasPrefix("/") : path.hasPrefix(ancestor + "/"))
     }
 
+    private static func lastPathComponentFast(_ path: String) -> Substring {
+        let utf8 = path.utf8
+        guard let slash = utf8.lastIndex(of: UInt8(ascii: "/")) else { return path[...] }
+        let after = utf8.index(after: slash)
+        return path[after...]
+    }
+
+    private static func parentPathFast(_ path: Substring) -> Substring? {
+        let utf8 = path.utf8
+        guard let slash = utf8.lastIndex(of: UInt8(ascii: "/")), slash > utf8.startIndex else { return nil }
+        return path[..<slash]
+    }
+
     /// Reconciles historical baseline descendants (e.g. `.../Foo.app.bundle/Contents/Frameworks/Bar.framework`)
     /// into a current whole-package row (`.../Foo.app.bundle`) when scanner granularity changed across snapshots.
     private static func reconcileOpaquePackageBaseline(
@@ -87,58 +100,66 @@ public enum DeltaEngine {
     ) -> [String: Int64] {
         guard !baseline.isEmpty, !current.isEmpty else { return baseline }
         let currentIds = Set(current.map(\.id))
-        let candidatePackages = current.filter { item in
-            item.isDirectory != false
-                && !item.isRemainder
-                && item.purpose != .unattributed
-                && (item.id.hasPrefix("/") || item.id.hasPrefix("~/"))
-                && isOpaquePackageName((item.id as NSString).lastPathComponent)
-        }
-        guard !candidatePackages.isEmpty else { return baseline }
 
-        let candidateIds = Set(candidatePackages.map(\.id))
-        var hasDescendant = Set<String>()
-        for id in currentIds {
-            var ancestor = (id as NSString).deletingLastPathComponent
-            while !ancestor.isEmpty && ancestor != "/" && ancestor != "~" && ancestor != id {
-                if candidateIds.contains(ancestor) { hasDescendant.insert(ancestor) }
-                let next = (ancestor as NSString).deletingLastPathComponent
-                if next == ancestor { break }
-                ancestor = next
-            }
-        }
-        let eligiblePackages = candidateIds.subtracting(hasDescendant)
-        guard !eligiblePackages.isEmpty else { return baseline }
+        // Fast exit: only missing baseline entries can ever roll up into a current package.
+        let missingBaseline = baseline.filter { !currentIds.contains($0.key) }
+        guard !missingBaseline.isEmpty else { return baseline }
 
+        var candidateIds = Set<String>()
+        for item in current {
+            guard item.isDirectory != false,
+                  !item.isRemainder,
+                  item.purpose != .unattributed,
+                  item.id.hasPrefix("/") || item.id.hasPrefix("~/"),
+                  isOpaquePackageName(String(lastPathComponentFast(item.id))) else { continue }
+            candidateIds.insert(item.id)
+        }
+        guard !candidateIds.isEmpty else { return baseline }
+
+        // First match only the <=500 missing baseline entries to candidate packages (O(|baseline| * depth)).
         let limitedNorm = permissionLimitedPaths.map { normalizedForComparison($0.path, home: home) }
-        var reconciled: [String: Int64] = [:]
-        reconciled.reserveCapacity(baseline.count)
+        var provisionalMatch: [String: String] = [:]
+        var matchedPackages = Set<String>()
 
-        for (baseId, baseBytes) in baseline {
-            if currentIds.contains(baseId) {
-                reconciled[baseId, default: 0] += baseBytes
-                continue
-            }
-            let normBase = normalizedForComparison(baseId, home: home)
-            let touchesLimited = limitedNorm.contains { isUnder(normBase, $0) || isUnder($0, normBase) }
-            if !touchesLimited {
-                var ancestor = (baseId as NSString).deletingLastPathComponent
-                var matched: String?
-                while !ancestor.isEmpty && ancestor != "/" && ancestor != "~" && ancestor != baseId {
-                    if eligiblePackages.contains(ancestor) {
-                        matched = ancestor
-                        break
-                    }
-                    let next = (ancestor as NSString).deletingLastPathComponent
-                    if next == ancestor { break }
-                    ancestor = next
-                }
-                if let matched {
-                    reconciled[matched, default: 0] += baseBytes
+        for baseId in missingBaseline.keys {
+            if !limitedNorm.isEmpty {
+                let normBase = normalizedForComparison(baseId, home: home)
+                if limitedNorm.contains(where: { isUnder(normBase, $0) || isUnder($0, normBase) }) {
                     continue
                 }
             }
-            reconciled[baseId, default: 0] += baseBytes
+            var cur: Substring = baseId[...]
+            while let parent = parentPathFast(cur) {
+                if parent == "~" { break }
+                let parentStr = String(parent)
+                if candidateIds.contains(parentStr) {
+                    provisionalMatch[baseId] = parentStr
+                    matchedPackages.insert(parentStr)
+                    break
+                }
+                cur = parent
+            }
+        }
+        guard !matchedPackages.isEmpty else { return baseline }
+
+        // Only check whether the few matched packages have separately represented descendants in current.
+        let prefixes = matchedPackages.map { ($0, $0 + "/") }
+        var disqualified = Set<String>()
+        for id in currentIds where !matchedPackages.contains(id) {
+            for (pkg, prefix) in prefixes where !disqualified.contains(pkg) && id.hasPrefix(prefix) {
+                disqualified.insert(pkg)
+            }
+            if disqualified.count == matchedPackages.count { return baseline }
+        }
+
+        var reconciled: [String: Int64] = [:]
+        reconciled.reserveCapacity(baseline.count)
+        for (baseId, baseBytes) in baseline {
+            if let pkg = provisionalMatch[baseId], !disqualified.contains(pkg) {
+                reconciled[pkg, default: 0] += baseBytes
+            } else {
+                reconciled[baseId, default: 0] += baseBytes
+            }
         }
         return reconciled
     }
