@@ -1,19 +1,6 @@
 namespace diskpulse_blood;
 
-@repr(C) @derive(Copy)
-pub struct DpShallowScanResult {
-    pub status: i32
-    pub dataless_files: i32
-    pub files: i64
-    pub allocated_bytes: i64
-    pub logical_bytes: i64
-}
-
 extern service DarwinShim {
-    fn stat_dir_shallow(
-        path: std.ffi.CStr,
-        mut out_stats: DpShallowScanResult
-    ) -> i32 = "dp_darwin_stat_dir_shallow";
     fn alloc_copy(src: [u8]) -> u64 = "dp_darwin_alloc_copy";
     fn free_addr(addr: u64) -> () = "dp_darwin_free_addr";
 }
@@ -78,31 +65,6 @@ fn export_json_bytes(json_str: str, mut out_len: u64) -> u64 needs { DarwinShim 
     DarwinShim.alloc_copy(bytes.view_of())
 }
 
-pub fn scan_shallow_path(path: [u8]) -> DpShallowScanResult needs { DarwinShim } {
-    let result = DpShallowScanResult {
-        status: -1,
-        dataless_files: 0,
-        files: 0,
-        allocated_bytes: 0,
-        logical_bytes: 0,
-    }
-    provide { std.mem.Arena } {
-        let cpath = try {
-            std.ffi.CStr.from_bytes(path)?
-        } catch {
-            std.Malformed { .. } => {
-                result.status = -2
-                return result
-            }
-        }
-        let rc = DarwinShim.stat_dir_shallow(cpath, mut result)
-        if rc != 0 && result.status == 0 {
-            result.status = -1
-        }
-    }
-    result
-}
-
 @export("dp_blood_core_version")
 pub fn dp_blood_core_version() -> u32 {
     1u32
@@ -112,13 +74,6 @@ pub fn dp_blood_core_version() -> u32 {
 pub fn dp_blood_free_bytes(addr: u64) -> () {
     provide { DarwinShim } {
         DarwinShim.free_addr(addr)
-    }
-}
-
-@export("dp_blood_scan_shallow")
-pub fn dp_blood_scan_shallow(path: [u8]) -> DpShallowScanResult {
-    provide { DarwinShim } {
-        scan_shallow_path(path)
     }
 }
 
@@ -324,10 +279,6 @@ pub fn dp_blood_evaluate_alerts_json(req_json: [u8], mut out_len: u64) -> u64 {
     }
 }
 
-test "shallow scan via darwin getattrlistbulk shim" {
-    let p = std.bytes.of_str(".")
-    let res = dp_blood_scan_shallow(p.view_of())
-    assert res.status == 0
-    assert res.files >= 1
-    assert res.logical_bytes > 0
+test "blood core version export" {
+    assert dp_blood_core_version() == 1u32
 }

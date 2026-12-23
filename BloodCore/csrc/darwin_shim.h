@@ -6,14 +6,6 @@
 
 typedef struct {
     int32_t status;
-    int32_t dataless_files;
-    int64_t files;
-    int64_t allocated_bytes;
-    int64_t logical_bytes;
-} dp_darwin_shallow_stats_t;
-
-typedef struct {
-    int32_t status;
     int32_t dev;
     uint64_t ino;
     uint32_t nlink;
@@ -41,7 +33,6 @@ typedef struct {
     int64_t mtime_sec;
 } dp_darwin_bulk_entry_t;
 
-int32_t dp_darwin_stat_dir_shallow(const char *path, dp_darwin_shallow_stats_t *out_stats);
 int32_t dp_darwin_lstat(const char *path, dp_darwin_stat_t *out_stat);
 int32_t dp_darwin_open_dir(const char *path, int32_t expected_dev, int32_t *out_dev, uint64_t *out_ino, int32_t *out_errno);
 int32_t dp_darwin_open_dir_at(int32_t parent_fd, const char *name, int32_t expected_dev, int32_t *out_dev, uint64_t *out_ino, int32_t *out_errno);

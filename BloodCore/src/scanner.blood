@@ -280,6 +280,20 @@ struct WorkItem {
     name: str
     depth: i64
     in_cloud: bool
+    parent_idx: i64
+}
+
+struct ExpandedParent {
+    path: str
+    name: str
+    remainder: Totals
+    has_emitted: bool
+}
+
+struct TaggedUnemitted {
+    parent_idx: i64
+    totals: Totals
+    emitted_child: bool
 }
 
 fn walk_dir(
@@ -594,7 +608,7 @@ fn walk_dir(
     let emit_totals = if has_rows { remainder } else { total }
     let should_emit = if depth == 0 {
         emit_totals.files > 0 || emit_totals.dataless_count > 0 || !has_rows
-    } else if detail {
+    } else if depth <= state.max_detail_depth {
         (emit_totals.files > 0 || emit_totals.dataless_count > 0) && (emit_totals.allocated >= state.min_separate_node_bytes || has_rows)
     } else {
         false
@@ -646,7 +660,7 @@ struct SubtreeOutput {
     permission_limited: Vec<diskpulse_blood.models.PermissionLimitedDto>
     hard_links: Vec<HardLinkCharge>
     hard_link_saved_bytes: i64
-    unemitted: Totals
+    tagged_unemitted: Vec<TaggedUnemitted>
 }
 
 pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDto needs { DarwinFs, std.tasks.Tasks } {
@@ -893,11 +907,12 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
     // Only expand depth-1 directories into depth-2 work items for large volume roots (/) or /System/Volumes/Data
     // so small subtrees preserve their exact depth-1 parent rows without spilling into root remainder.
     let expand_depth2 = opts.root_path == "/System/Volumes/Data" || opts.root_path == "/"
+    let expanded_parents = Vec.new<ExpandedParent>()
     let work_items = Vec.new<WorkItem>()
     for td in move top_dirs {
         let td_cloud = root_cloud || is_cloud_path(td.path)
         if !expand_depth2 || is_opaque_package(td.name) || opts.max_detail_depth <= 2 {
-            work_items.push(WorkItem { path: td.path.clone(), name: td.name.clone(), depth: 1, in_cloud: td_cloud })
+            work_items.push(WorkItem { path: td.path.clone(), name: td.name.clone(), depth: 1, in_cloud: td_cloud, parent_idx: -1 })
             continue
         }
         let sub_dev: i32 = 0
@@ -910,7 +925,7 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
                 std.ffi.CStr.from_bytes(spb.view_of())?
             } catch {
                 std.Malformed { .. } => {
-                    work_items.push(WorkItem { path: td.path.clone(), name: td.name.clone(), depth: 1, in_cloud: td_cloud })
+                    work_items.push(WorkItem { path: td.path.clone(), name: td.name.clone(), depth: 1, in_cloud: td_cloud, parent_idx: -1 })
                     continue
                 }
             }
@@ -927,6 +942,9 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
             }
             continue
         }
+        let pidx = expanded_parents.len().to_i64()
+        let ep_rem = empty_totals()
+        let ep_emitted = false
         let sub_prefix = "${td.path}/"
         let sub_done = false
         let se = make_zero_entry()
@@ -940,7 +958,7 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
                         errno_code: rerr,
                         is_likely_fda_fixable: is_likely_fda_path(td.path),
                     })
-                    root_remainder.flags = root_remainder.flags | diskpulse_blood.models.flag_permission_limited()
+                    ep_rem.flags = ep_rem.flags | diskpulse_blood.models.flag_permission_limited()
                 }
                 sub_done = true
                 continue
@@ -956,16 +974,16 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
                         if root_state.has_exclusions && is_excluded(spath, exclusions) { si = si + 1; continue }
                         let sp_lower = diskpulse_blood.rules.ascii_lower(spath)
                         let scloud = td_cloud || sp_lower.contains("/library/cloudstorage") || sp_lower.contains("/library/mobile documents")
-                        work_items.push(WorkItem { path: spath, name: sname, depth: 2, in_cloud: scloud })
+                        work_items.push(WorkItem { path: spath, name: sname, depth: 2, in_cloud: scloud, parent_idx: pidx })
                     } else {
-                        root_remainder.flags = root_remainder.flags | diskpulse_blood.models.flag_dataless_cloud()
+                        ep_rem.flags = ep_rem.flags | diskpulse_blood.models.flag_dataless_cloud()
                     }
                 } else if se.obj_type == 1 {
                     let is_dl = (se.flags & sf_dataless()) != 0u32 || (td_cloud && se.allocated_bytes == 0 && se.logical_bytes > 0)
                     if is_dl {
-                        root_remainder.dataless_count = root_remainder.dataless_count + 1
-                        root_remainder.dataless_logical = root_remainder.dataless_logical + se.logical_bytes
-                        root_remainder.flags = root_remainder.flags | diskpulse_blood.models.flag_dataless_cloud()
+                        ep_rem.dataless_count = ep_rem.dataless_count + 1
+                        ep_rem.dataless_logical = ep_rem.dataless_logical + se.logical_bytes
+                        ep_rem.flags = ep_rem.flags | diskpulse_blood.models.flag_dataless_cloud()
                     } else {
                         let alloc = se.allocated_bytes
                         let logical = se.logical_bytes
@@ -1001,14 +1019,15 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
                                 dataless_placeholder_count: 0,
                                 dataless_logical_bytes: 0,
                             })
+                            ep_emitted = true
                             if is_hl && charged > 0 {
                                 root_state.hard_links.push(HardLinkCharge { node_idx: idx, dev: se.dev, ino: se.ino, allocated: charged })
                             }
                         } else {
-                            root_remainder.files = root_remainder.files + 1
-                            root_remainder.allocated = root_remainder.allocated + charged
-                            root_remainder.logical = root_remainder.logical + logical
-                            root_remainder.flags = root_remainder.flags | fflags
+                            ep_rem.files = ep_rem.files + 1
+                            ep_rem.allocated = ep_rem.allocated + charged
+                            ep_rem.logical = ep_rem.logical + logical
+                            ep_rem.flags = ep_rem.flags | fflags
                         }
                     }
                 }
@@ -1016,6 +1035,12 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
             }
         }
         DarwinFs.close_fd(sub_fd)
+        expanded_parents.push(ExpandedParent {
+            path: td.path,
+            name: td.name,
+            remainder: ep_rem,
+            has_emitted: ep_emitted,
+        })
     }
 
     // Done using root_state.buf_handle on main thread
@@ -1048,18 +1073,21 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
         let w_prev: i32 = 0
         if throttle { w_prev = DarwinFs.set_iopol_throttle(1) }
         let ws = new_walk_state(vol_name.clone(), root_dev, max_depth, min_bytes, max_large, exclusions.clone())
-        let w_unemitted = empty_totals()
+        let w_tagged = Vec.new<TaggedUnemitted>()
         loop {
             let idx = next_work.fetch_add(1u64, std.sync.Ordering.Relaxed)
             if idx >= work_items.len() { break }
             let item = work_items[idx]
+            let before_nodes = ws.nodes.len()
             let u = walk_dir(mut ws, item.path.clone(), item.name.clone(), -1, item.depth, item.in_cloud, false)
-            w_unemitted.files = w_unemitted.files + u.files
-            w_unemitted.allocated = w_unemitted.allocated + u.allocated
-            w_unemitted.logical = w_unemitted.logical + u.logical
-            w_unemitted.dataless_count = w_unemitted.dataless_count + u.dataless_count
-            w_unemitted.dataless_logical = w_unemitted.dataless_logical + u.dataless_logical
-            w_unemitted.flags = w_unemitted.flags | u.flags
+            let emitted_child = ws.nodes.len() > before_nodes
+            if u.files > 0 || u.dataless_count > 0 || u.flags != 0u32 || (emitted_child && item.parent_idx >= 0) {
+                w_tagged.push(TaggedUnemitted {
+                    parent_idx: item.parent_idx,
+                    totals: u,
+                    emitted_child: emitted_child,
+                })
+            }
         }
         DarwinFs.worker_buf_destroy(ws.buf_handle)
         if throttle { let _ = DarwinFs.set_iopol_throttle(w_prev) }
@@ -1069,7 +1097,7 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
             permission_limited: ws.permission_limited,
             hard_links: ws.hard_links,
             hard_link_saved_bytes: ws.hard_link_saved_bytes,
-            unemitted: w_unemitted,
+            tagged_unemitted: w_tagged,
         }
     }
 
@@ -1080,12 +1108,11 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
         for n in move out.nodes {
             root_state.nodes.push(move n)
         }
+        let unemitted_hl_deduct: i64 = 0
         for hl in move out.hard_links {
             if root_state.local_seen_links.contains(hl.ino) {
                 if hl.node_idx == 1_000_000_000u64 {
-                    let sub = if out.unemitted.allocated >= hl.allocated { hl.allocated } else { out.unemitted.allocated }
-                    out.unemitted.allocated = out.unemitted.allocated - sub
-                    root_state.hard_link_saved_bytes = root_state.hard_link_saved_bytes + sub
+                    unemitted_hl_deduct = unemitted_hl_deduct + hl.allocated
                 } else {
                     let target_idx = base_idx + hl.node_idx
                     if target_idx < root_state.nodes.len() {
@@ -1105,12 +1132,65 @@ pub fn scan_volume(opts: ScanOptionsDto) -> diskpulse_blood.models.ScanSummaryDt
         for pl in move out.permission_limited {
             root_state.permission_limited.push(move pl)
         }
-        root_remainder.files = root_remainder.files + out.unemitted.files
-        root_remainder.allocated = root_remainder.allocated + out.unemitted.allocated
-        root_remainder.logical = root_remainder.logical + out.unemitted.logical
-        root_remainder.dataless_count = root_remainder.dataless_count + out.unemitted.dataless_count
-        root_remainder.dataless_logical = root_remainder.dataless_logical + out.unemitted.dataless_logical
-        root_remainder.flags = root_remainder.flags | out.unemitted.flags
+        for tu in move out.tagged_unemitted {
+            let alloc = tu.totals.allocated
+            if unemitted_hl_deduct > 0 && alloc > 0 {
+                let sub = if alloc >= unemitted_hl_deduct { unemitted_hl_deduct } else { alloc }
+                alloc = alloc - sub
+                unemitted_hl_deduct = unemitted_hl_deduct - sub
+                root_state.hard_link_saved_bytes = root_state.hard_link_saved_bytes + sub
+            }
+            if tu.parent_idx >= 0 && tu.parent_idx.to_u64() < expanded_parents.len() {
+                let pu = tu.parent_idx.to_u64()
+                expanded_parents[pu].remainder.files = expanded_parents[pu].remainder.files + tu.totals.files
+                expanded_parents[pu].remainder.allocated = expanded_parents[pu].remainder.allocated + alloc
+                expanded_parents[pu].remainder.logical = expanded_parents[pu].remainder.logical + tu.totals.logical
+                expanded_parents[pu].remainder.dataless_count = expanded_parents[pu].remainder.dataless_count + tu.totals.dataless_count
+                expanded_parents[pu].remainder.dataless_logical = expanded_parents[pu].remainder.dataless_logical + tu.totals.dataless_logical
+                expanded_parents[pu].remainder.flags = expanded_parents[pu].remainder.flags | tu.totals.flags
+                if tu.emitted_child {
+                    expanded_parents[pu].has_emitted = true
+                }
+            } else {
+                root_remainder.files = root_remainder.files + tu.totals.files
+                root_remainder.allocated = root_remainder.allocated + alloc
+                root_remainder.logical = root_remainder.logical + tu.totals.logical
+                root_remainder.dataless_count = root_remainder.dataless_count + tu.totals.dataless_count
+                root_remainder.dataless_logical = root_remainder.dataless_logical + tu.totals.dataless_logical
+                root_remainder.flags = root_remainder.flags | tu.totals.flags
+            }
+        }
+    }
+
+    // Emit depth-1 expanded parent remainders (e.g. Applications · other, Library · other, Users · other)
+    // instead of dumping them into root Data · other.
+    for ep in move expanded_parents {
+        if ep.remainder.files > 0 || ep.remainder.dataless_count > 0 {
+            if ep.remainder.allocated >= opts.min_separate_node_bytes || ep.has_emitted {
+                let display = if ep.has_emitted { "${ep.name} · other" } else { ep.name.clone() }
+                root_state.nodes.push(diskpulse_blood.models.ScannedNodeDto {
+                    path: ep.path,
+                    display_name: display,
+                    allocated_bytes: ep.remainder.allocated,
+                    logical_bytes: ep.remainder.logical,
+                    file_count: ep.remainder.files,
+                    is_directory: true,
+                    modified_epoch_sec: 0,
+                    has_modified: false,
+                    flags: ep.remainder.flags,
+                    volume_name: opts.volume_name.clone(),
+                    dataless_placeholder_count: ep.remainder.dataless_count,
+                    dataless_logical_bytes: ep.remainder.dataless_logical,
+                })
+            } else {
+                root_remainder.files = root_remainder.files + ep.remainder.files
+                root_remainder.allocated = root_remainder.allocated + ep.remainder.allocated
+                root_remainder.logical = root_remainder.logical + ep.remainder.logical
+                root_remainder.dataless_count = root_remainder.dataless_count + ep.remainder.dataless_count
+                root_remainder.dataless_logical = root_remainder.dataless_logical + ep.remainder.dataless_logical
+                root_remainder.flags = root_remainder.flags | ep.remainder.flags
+            }
+        }
     }
 
     if root_remainder.files > 0 || root_remainder.dataless_count > 0 || root_state.nodes.is_empty() {

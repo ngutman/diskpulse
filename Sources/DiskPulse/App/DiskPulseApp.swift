@@ -82,6 +82,7 @@ struct DiskPulseApp: App {
     }()
 
     private var quitMonitor: Any?
+    private var termSource: DispatchSourceSignal?
 
     // Dock sends a Quit Apple event. AppKit otherwise rejects it before consulting
     // applicationShouldTerminate while a document-modal sheet is open.
@@ -107,6 +108,23 @@ struct DiskPulseApp: App {
             }
         }
         (model.source as? LiveDataSource)?.start()
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            guard let self else { exit(0) }
+            if let live = self.model.source as? LiveDataSource {
+                self.model.beginTermination()
+                Task { @MainActor in
+                    await self.model.cleanup?.waitForCompletion()
+                    await live.stop()
+                    exit(0)
+                }
+            } else {
+                exit(0)
+            }
+        }
+        source.resume()
+        termSource = source
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

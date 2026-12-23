@@ -22,21 +22,6 @@
 extern "C" {
 #endif
 
-typedef struct diskpulse_blood_DpShallowScanResult {
-    int32_t status;
-    int32_t dataless_files;
-    int64_t files;
-    int64_t allocated_bytes;
-    int64_t logical_bytes;
-} diskpulse_blood_DpShallowScanResult;
-#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
-static_assert(sizeof(diskpulse_blood_DpShallowScanResult) == 32, "diskpulse_blood_DpShallowScanResult size mismatch");
-static_assert(alignof(diskpulse_blood_DpShallowScanResult) == 8, "diskpulse_blood_DpShallowScanResult alignment mismatch");
-#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(diskpulse_blood_DpShallowScanResult) == 32, "diskpulse_blood_DpShallowScanResult size mismatch");
-_Static_assert(_Alignof(diskpulse_blood_DpShallowScanResult) == 8, "diskpulse_blood_DpShallowScanResult alignment mismatch");
-#endif
-
 extern uint64_t dp_blood_classify_batch_json(const uint8_t *req_json_ptr, size_t req_json_len, uint64_t *out_len);
 extern uint64_t dp_blood_classify_node_json(const uint8_t *req_json_ptr, size_t req_json_len, uint64_t *out_len);
 extern uint64_t dp_blood_compute_deltas_json(const uint8_t *req_json_ptr, size_t req_json_len, uint64_t *out_len);
@@ -44,7 +29,6 @@ extern uint32_t dp_blood_core_version(void);
 extern uint64_t dp_blood_evaluate_alerts_json(const uint8_t *req_json_ptr, size_t req_json_len, uint64_t *out_len);
 extern void dp_blood_free_bytes(uint64_t addr);
 extern uint64_t dp_blood_probe_files_json(const uint8_t *req_json_ptr, size_t req_json_len, uint64_t *out_len);
-extern diskpulse_blood_DpShallowScanResult dp_blood_scan_shallow(const uint8_t *path_ptr, size_t path_len);
 extern uint64_t dp_blood_scan_volume_json(const uint8_t *opts_json_ptr, size_t opts_json_len, uint64_t *out_len);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted

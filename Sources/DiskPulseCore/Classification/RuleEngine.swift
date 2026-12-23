@@ -34,13 +34,8 @@ public final class RuleEngine: RuleClassifying, Sendable {
             dataless_count: Int64(node.datalessPlaceholderCount),
             home: home
         )
-        let res: BloodClassifyResultDTO
-        do {
-            res = try BloodRuntime.invokeJSON(req) { ptr, len, outLen in
-                dp_blood_classify_node_json(ptr, len, outLen)
-            }
-        } catch {
-            return fallbackUnclassified(node: node, observedProcess: observedProcess)
+        let res: BloodClassifyResultDTO = try! BloodRuntime.invokeJSON(req) { ptr, len, outLen in
+            dp_blood_classify_node_json(ptr, len, outLen)
         }
         return materialize(node: node, res: res, observedProcess: observedProcess)
     }
@@ -56,10 +51,8 @@ public final class RuleEngine: RuleClassifying, Sendable {
                 home: home
             )
         }
-        guard let results: [BloodClassifyResultDTO] = try? BloodRuntime.invokeJSON(reqs, call: { ptr, len, outLen in
+        let results: [BloodClassifyResultDTO] = try! BloodRuntime.invokeJSON(reqs) { ptr, len, outLen in
             dp_blood_classify_batch_json(ptr, len, outLen)
-        }), results.count == nodes.count else {
-            return nodes.map { classify(node: $0, observedProcess: nil) }
         }
         return zip(nodes, results).map { materialize(node: $0, res: $1, observedProcess: nil) }
     }
@@ -95,29 +88,6 @@ public final class RuleEngine: RuleClassifying, Sendable {
             gitMetadata: git,
             modifiedAt: node.modifiedAt,
             isRemainder: res.is_remainder,
-            isDirectory: node.isDirectory
-        )
-    }
-
-    private func fallbackUnclassified(node: ScannedNode, observedProcess: ProcessAttribution?) -> ClassifiedItem {
-        ClassifiedItem(
-            id: node.path,
-            name: node.displayName,
-            path: node.path,
-            allocatedBytes: node.allocatedBytes,
-            logicalBytes: node.logicalBytes,
-            purpose: .otherData,
-            software: "Other files",
-            location: "Other data paths",
-            cleanup: .keepByDefault,
-            volume: node.volumeName,
-            safetyNote: CleanupTier.keepByDefault.defaultGuidance,
-            apfsCaveat: "",
-            flags: node.flags,
-            attribution: observedProcess ?? ProcessAttribution(confidence: .pathOwner, ownerLabel: "Other files"),
-            gitMetadata: nil,
-            modifiedAt: node.modifiedAt,
-            isRemainder: node.displayName.hasSuffix(" · other"),
             isDirectory: node.isDirectory
         )
     }

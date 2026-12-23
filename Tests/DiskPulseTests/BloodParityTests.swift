@@ -89,4 +89,37 @@ final class BloodCoreTests: XCTestCase {
         XCTAssertFalse(summary.nodes.contains { $0.displayName.hasPrefix("Data") },
                        "subtree scan must use folder basename, not volume name 'Data · other'")
     }
+
+    func testOpaqueAppBundleEmitsAsSingleNodeAndNotRootRemainder() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dp-blood-opaque-\(UUID().uuidString)", isDirectory: true)
+        let appContents = root.appendingPathComponent("Applications/SampleApp.app/Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: appContents, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try Data(repeating: 0xAB, count: 262_144).write(to: appContents.appendingPathComponent("SampleApp"))
+        try Data(repeating: 0xCD, count: 4_096).write(to: root.appendingPathComponent("root.txt"))
+
+        let opts = FileScanOptions(
+            rootPath: root.path,
+            volumeName: "Data",
+            maxDetailDepth: 5,
+            minSeparateNodeBytes: 65_536,
+            maxTrackedLargeFiles: 10,
+            excludedPrefixes: [],
+            throttleIO: false
+        )
+
+        let summary = try await FastFileScanner().scan(options: opts)
+        let appPath = root.appendingPathComponent("Applications/SampleApp.app").path
+        let appNode = summary.nodes.first { $0.path == appPath }
+        XCTAssertNotNil(appNode, "Opaque .app bundle >= minSeparateNodeBytes must emit as its own node")
+        XCTAssertEqual(appNode?.displayName, "SampleApp.app")
+        XCTAssertGreaterThanOrEqual(appNode?.allocatedBytes ?? 0, 262_144)
+        XCTAssertFalse(summary.nodes.contains { $0.path.hasPrefix(appPath + "/") },
+                       "Opaque .app bundle must not emit separate child nodes inside the bundle")
+        let rootNode = summary.nodes.first { $0.path == root.path }
+        XCTAssertLessThan(rootNode?.allocatedBytes ?? 0, 65_536,
+                          "Opaque .app bundle bytes must not spill into root remainder")
+    }
 }

@@ -1,7 +1,9 @@
+import DiskPulseBloodC
 import Foundation
 
-/// Transitions, including recoveries, are persisted as events. Replaying the latest
-/// transition keeps the hysteresis band intact across app restarts.
+/// Alert evaluation engine backed by BloodCore (`BloodCore/src/alerts.blood`).
+/// Transitions, including recoveries, are persisted as events so the 5% hysteresis band
+/// stays intact across app restarts.
 public final class AlertEngine: Sendable {
     public init() {}
 
@@ -14,67 +16,135 @@ public final class AlertEngine: Sendable {
         ]
     }
 
+    private struct BloodAlertRuleDTO: Encodable {
+        let id: String
+        let title: String
+        let kind: String
+        let threshold_bytes: Int64
+        let window_seconds: Int64
+        let window_label: String
+        let target_match: String
+        let is_enabled: Bool
+        let cooldown_minutes: Int64
+        let snoozed_until_epoch: Int64
+    }
+
+    private struct BloodAlertEvalItemDTO: Encodable {
+        let path: String
+        let software: String
+        let allocated_bytes: Int64
+    }
+
+    private struct BloodAlertTrendSampleDTO: Encodable {
+        let timestamp_epoch: Int64
+        let used_bytes: Int64
+    }
+
+    private struct BloodAlertEventDTO: Codable {
+        let rule_id: String
+        let triggered_at_epoch: Int64
+        let title: String
+        let detail: String
+        let observed_bytes: Int64
+        let is_active: Bool
+        let threshold_bytes: Int64
+    }
+
+    private struct BloodEvaluateAlertsReq: Encodable {
+        let rules: [BloodAlertRuleDTO]
+        let container_ts: Int64
+        let container_used: Int64
+        let container_free: Int64
+        let items: [BloodAlertEvalItemDTO]
+        let recent_events: [BloodAlertEventDTO]
+        let trend_samples: [BloodAlertTrendSampleDTO]
+        let now_epoch: Int64
+        let home: String
+    }
+
     public func evaluate(rules: [AlertRule], container: APFSContainerSnapshot, items: [ClassifiedItem],
                          deltasByWindow: [TimeWindow: [DeltaEntry]], recentEvents: [AlertEvent], now: Date,
                          trendPointsByWindow: [TimeWindow: [TrendPoint]] = [:]) -> [AlertEvent] {
-        let history = Dictionary(grouping: recentEvents.filter { $0.triggeredAt <= now }, by: \.ruleId)
-        return rules.compactMap { rule in
-            guard rule.isEnabled, (rule.snoozedUntil ?? .distantPast) <= now,
-                  let bytes = observed(rule, container, items, trendPointsByWindow) else { return nil }
-            let previous = history[rule.id] ?? []
-            let active = previous.max { $0.triggeredAt < $1.triggeredAt }?.isActive ?? false
-            let floor = rule.kind == .lowFreeSpace
-            let threshold = rule.thresholdBytes
-            if active {
-                // Require a full 5% recovery, rounding fractional bytes away from the threshold.
-                let margin = threshold / 20 + (threshold % 20 == 0 ? 0 : 1)
-                guard floor ? bytes - threshold >= margin : bytes <= threshold - margin else { return nil }
-            } else {
-                guard floor ? bytes < threshold : bytes > threshold else { return nil }
-                let cooldown = TimeInterval(max(0, rule.cooldownMinutes)) * 60
-                guard !previous.contains(where: { $0.isActive && now.timeIntervalSince($0.triggeredAt) < cooldown }) else { return nil }
-            }
-            let value = ByteFormatting.decimalString(bytes)
-            let limit = ByteFormatting.decimalString(threshold)
-            let window = rule.kind == .burnRateSpike ? " in \((rule.window ?? .h1).displayLabel)" : ""
-            let detail = "\(active ? "Recovered" : "Triggered") at \(value)\(window) (threshold \(limit))."
-            return AlertEvent(ruleId: rule.id, triggeredAt: now, title: rule.title, detail: detail,
-                              observedBytes: bytes, isActive: !active, thresholdBytes: threshold)
+        guard !rules.isEmpty else { return [] }
+        func toUs(_ date: Date) -> Int64 {
+            if date >= .distantFuture { return 4_000_000_000_000_000_000 }
+            if date <= .distantPast { return 0 }
+            return Int64((date.timeIntervalSince1970 * 1_000_000.0).rounded())
         }
-    }
+        let nowUs = toUs(now)
+        let containerUs = toUs(container.timestamp)
 
-    private func observed(_ rule: AlertRule, _ container: APFSContainerSnapshot, _ items: [ClassifiedItem],
-                          _ samples: [TimeWindow: [TrendPoint]]) -> Int64? {
-        switch rule.kind {
-        case .lowFreeSpace: return container.strictFreeBytes
-        case .burnRateSpike:
-            let window = rule.window ?? .h1
-            let cutoff = container.timestamp.addingTimeInterval(-window.durationSeconds)
-            guard let first = samples[window]?.lazy.filter({
-                $0.timestamp >= cutoff && $0.timestamp < container.timestamp
-            }).min(by: { $0.timestamp < $1.timestamp }) else { return nil }
-            return container.capacityInUseBytes - first.usedBytes
-        case .pathBudget, .softwareBudget:
-            guard let match = rule.targetMatch?.trimmingCharacters(in: .whitespacesAndNewlines), !match.isEmpty else { return nil }
-            let target = RuleEngine.normalizedPath(match).lowercased()
-            return items.reduce(0) { total, item in
-                let matches: Bool
-                if rule.kind == .softwareBudget {
-                    matches = item.software.caseInsensitiveCompare(match) == .orderedSame
-                } else {
-                    let path = RuleEngine.normalizedPath(item.path).lowercased()
-                    if target == "/" {
-                        matches = path.hasPrefix("/") || path.under("~")
-                    } else if target == "~" {
-                        matches = path.under("~")
-                    } else if !target.contains("/") {
-                        matches = path == target || path.hasSuffix("/" + target)
-                    } else {
-                        matches = path.under(target)
-                    }
-                }
-                return total + (matches ? item.allocatedBytes : 0)
+        let evalItems = items.map {
+            BloodAlertEvalItemDTO(path: $0.path, software: $0.software, allocated_bytes: $0.allocatedBytes)
+        }
+        let recentDTOs = recentEvents.map {
+            BloodAlertEventDTO(
+                rule_id: $0.ruleId,
+                triggered_at_epoch: toUs($0.triggeredAt),
+                title: $0.title,
+                detail: $0.detail,
+                observed_bytes: $0.observedBytes,
+                is_active: $0.isActive,
+                threshold_bytes: $0.thresholdBytes ?? 0
+            )
+        }
+
+        var emitted: [AlertEvent] = []
+        for rule in rules {
+            let win = rule.window ?? .h1
+            let samples = (rule.kind == .burnRateSpike ? (trendPointsByWindow[win] ?? []) : []).map {
+                BloodAlertTrendSampleDTO(timestamp_epoch: toUs($0.timestamp), used_bytes: $0.usedBytes)
+            }
+            let snoozeUs: Int64 = rule.snoozedUntil.map(toUs) ?? 0
+            let kindKey: String
+            switch rule.kind {
+            case .lowFreeSpace: kindKey = "lowFreeSpace"
+            case .burnRateSpike: kindKey = "burnRateSpike"
+            case .pathBudget: kindKey = "pathBudget"
+            case .softwareBudget: kindKey = "softwareBudget"
+            }
+            let ruleDTO = BloodAlertRuleDTO(
+                id: rule.id,
+                title: rule.title,
+                kind: kindKey,
+                threshold_bytes: rule.thresholdBytes,
+                window_seconds: Int64(win.durationSeconds) * 1_000_000,
+                window_label: win.displayLabel,
+                target_match: rule.targetMatch ?? "",
+                is_enabled: rule.isEnabled,
+                cooldown_minutes: Int64(max(0, rule.cooldownMinutes)) * 1_000_000,
+                snoozed_until_epoch: snoozeUs
+            )
+            let req = BloodEvaluateAlertsReq(
+                rules: [ruleDTO],
+                container_ts: containerUs,
+                container_used: container.capacityInUseBytes,
+                container_free: container.strictFreeBytes,
+                items: evalItems,
+                recent_events: recentDTOs,
+                trend_samples: samples,
+                now_epoch: nowUs,
+                home: NSHomeDirectory()
+            )
+            guard let results: [BloodAlertEventDTO] = try? BloodRuntime.invokeJSON(req, call: { ptr, len, outLen in
+                dp_blood_evaluate_alerts_json(ptr, len, outLen)
+            }) else { continue }
+            for ev in results {
+                let value = ByteFormatting.decimalString(ev.observed_bytes)
+                let limit = ByteFormatting.decimalString(ev.threshold_bytes)
+                let winSuffix = rule.kind == .burnRateSpike ? " in \(win.displayLabel)" : ""
+                let detail = "\(ev.is_active ? "Triggered" : "Recovered") at \(value)\(winSuffix) (threshold \(limit))."
+                emitted.append(AlertEvent(
+                    ruleId: ev.rule_id,
+                    triggeredAt: now,
+                    title: ev.title,
+                    detail: detail,
+                    observedBytes: ev.observed_bytes,
+                    isActive: ev.is_active,
+                    thresholdBytes: ev.threshold_bytes
+                ))
             }
         }
+        return emitted
     }
 }

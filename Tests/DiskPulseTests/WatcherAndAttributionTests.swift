@@ -11,6 +11,30 @@ final class WatcherAndAttributionTests: XCTestCase {
         XCTAssertEqual(BurstCoalescer.coalesce(["/a/", "/a/b", "/ab", "/ab"]), ["/a", "/ab"])
     }
 
+    func testProtectedBoundaryDoesNotSwallowDescendantEventsWhenPreserved() {
+        let home = "/System/Volumes/Data/Users/demo"
+        let childDir = "/System/Volumes/Data/Users/demo/dp-usability-test"
+        let nestedDir = "/System/Volumes/Data/Users/demo/dp-usability-test/sub"
+        let coalesced = BurstCoalescer.coalesce(
+            [home, childDir, nestedDir],
+            watchedRoots: ["/System/Volumes/Data"],
+            preserveProtectedBoundaryDescendants: true
+        )
+        XCTAssertTrue(coalesced.contains(home), "Direct-file change in ~ must still be kept")
+        XCTAssertTrue(coalesced.contains(childDir), "Shallow ~ scan must not swallow child folder event")
+        // Non-protected childDir still covers its own nestedDir if childDir is not a protected boundary
+        // (here ~/dp-usability-test is depth 3 under /Users so it is also a protected top-level user dir,
+        //  so nestedDir is preserved too; a deeper non-protected dir collapses normally)
+        let project = "/System/Volumes/Data/Users/demo/projects/app/src"
+        let projectNested = "/System/Volumes/Data/Users/demo/projects/app/src/deep"
+        let projectCoalesced = BurstCoalescer.coalesce(
+            [home, project, projectNested],
+            watchedRoots: ["/System/Volumes/Data"],
+            preserveProtectedBoundaryDescendants: true
+        )
+        XCTAssertEqual(projectCoalesced, [home, project])
+    }
+
     func testLiveWatcherDeliversDirectoryAndEventID() async throws {
         let root = try temporaryDirectory()
         let resolved = try XCTUnwrap(realpath(root.path, nil))

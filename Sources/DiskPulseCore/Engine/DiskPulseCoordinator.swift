@@ -1175,7 +1175,7 @@ private struct ScanIndex {
             if devices[bucket] != nil && !promoted.contains(path) { return path }
             return bucket
         }
-        return BurstCoalescer.coalesce(targets, watchedRoots: roots)
+        return BurstCoalescer.coalesce(targets, watchedRoots: roots, preserveProtectedBoundaryDescendants: true)
     }
 
     private func owner(of path: String) -> String? {
