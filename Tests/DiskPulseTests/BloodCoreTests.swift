@@ -139,4 +139,32 @@ final class BloodCoreTests: XCTestCase {
         XCTAssertEqual(incSummary.nodes.first?.displayName, "SampleApp.app")
         XCTAssertGreaterThanOrEqual(incSummary.nodes.first?.allocatedBytes ?? 0, 262_144)
     }
+
+    func testIncrementalDepthZeroRollsUpSmallFilesIntoSingleFolderNode() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dp-blood-rollup-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        for idx in 0..<25 {
+            try Data(repeating: UInt8(idx), count: 4_096).write(to: dir.appendingPathComponent("tiny-\(idx).cache"))
+        }
+
+        var opts = FileScanOptions(
+            rootPath: dir.path,
+            volumeName: "Data",
+            maxDetailDepth: 12,
+            minSeparateNodeBytes: 50_000_000,
+            maxTrackedLargeFiles: 0,
+            excludedPrefixes: [],
+            throttleIO: false
+        )
+        opts.parallelize = false
+
+        let summary = try await FastFileScanner().scan(options: opts)
+        XCTAssertEqual(summary.totalFilesVisited, 25)
+        XCTAssertEqual(summary.nodes.count, 1, "Small direct files at depth 0 must roll into a single folder node")
+        XCTAssertEqual(summary.nodes.first?.path, dir.path)
+        XCTAssertEqual(summary.nodes.first?.fileCount, 25)
+    }
 }
