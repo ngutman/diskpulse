@@ -40,10 +40,9 @@ struct TrendsView: View {
                 VStack(spacing: 9) {
                     HStack(spacing: 10) {
                         Text("Used space").font(.system(size: 15, weight: .semibold))
-                        if let first = history.readings.first, let last = history.readings.last, first.id != last.id {
-                            DeltaBadge(bytes: last.bytes - first.bytes,
-                                       windowLabel: range.label(last.id.timeIntervalSince(first.id)))
-                                .help("Net change between the first and last readings in this chart")
+                        if let change = model.netChange(since: start) {
+                            DeltaBadge(bytes: change.deltaBytes, windowLabel: range.label(change.elapsed))
+                                .help("Net change from the opening baseline to the latest reading in this chart")
                         }
                         Spacer()
                         Choices(options: HistoryRange.allCases, selection: $range) { $0.rawValue }
