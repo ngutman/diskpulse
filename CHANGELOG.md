@@ -2,6 +2,18 @@
 
 All notable changes to DiskPulse are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Changelog & Release Flow (`scripts/changelog.sh`, `docs/RELEASING.md`):** Added `draft`, `release`, `read`, and `check` commands to draft notes from Conventional Commits, finalize dated release sections, bump `Resources/Info.plist`, validate `CHANGELOG.md` in `scripts/check.sh` and `scripts/release.sh`, and generate `RELEASE_NOTES.md` with `--dry-run` support.
+
+### Changed
+- **BloodCore & AlertEngine:** Simplified the BloodCore C-ABI and `AlertEngine` batching, and renamed `BloodParityTests` to `BloodCoreTests` (#8).
+
+### Fixed
+- **Trends:** Anchored net storage change to the opening baseline median for more accurate trend deltas (#10).
+- **What Changed & Menu Bar:** Show "Not in latest scan" for absent baseline movers instead of stale/misleading sizes (#9).
+
 ## [0.3.0] — 2026-12-23
 
 ### Changed

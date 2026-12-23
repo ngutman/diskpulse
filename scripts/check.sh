@@ -88,12 +88,14 @@ if [[ -n "$CONFLICTS" ]]; then
   fail "Unresolved Git conflict markers found."
 fi
 
+./scripts/changelog.sh check || fail "CHANGELOG.md validation failed."
+
 # ---------------------------------------------------------------------------
 # Gate 2: Public-repo privacy & secret leak checks
 # ---------------------------------------------------------------------------
 step "2/6 Privacy & secret hygiene"
 
-SCAN_PATHS=(Sources Tests Resources scripts README.md ARCHITECTURE.md AGENTS.md CHANGELOG.md .githooks .github)
+SCAN_PATHS=(Sources Tests Resources scripts docs README.md ARCHITECTURE.md AGENTS.md CHANGELOG.md .githooks .github)
 EXISTING_SCAN_PATHS=()
 for p in "${SCAN_PATHS[@]}"; do
   [[ -e "$p" ]] && EXISTING_SCAN_PATHS+=("$p")

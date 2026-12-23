@@ -9,17 +9,21 @@ NOTARY_PROFILE="${DISKPULSE_NOTARY_PROFILE:-diskpulse-notary}"
 SKIP_NOTARIZE=0
 SKIP_GATES=0
 ALLOW_DIRTY=0
+DRY_RUN=0
 
 usage() {
   cat <<'USAGE'
 Usage: ./scripts/release.sh <version> [options]
 
-Builds an Apple Silicon (arm64) DiskPulse.app powered by BloodCore, signs with
-Developer ID + hardened runtime + secure timestamp, notarizes & staples via Apple
-notarytool, packages .dmg + .zip, and generates SHA256SUMS.txt in dist/release/.
+Validates CHANGELOG.md and Resources/Info.plist for <version>, builds an Apple Silicon
+(arm64) DiskPulse.app powered by BloodCore, signs with Developer ID + hardened runtime +
+secure timestamp, notarizes & staples via Apple notarytool, packages .dmg + .zip, and
+generates SHA256SUMS.txt + RELEASE_NOTES.md in dist/release/.
 
 Options:
   --notary-profile <name>  Keychain profile for xcrun notarytool (default: diskpulse-notary)
+  --dry-run                Validate Info.plist, CHANGELOG.md, and gates, preview release
+                           notes, and exit without signing/notarizing or writing artifacts
   --skip-notarize          Skip Apple notarization & stapling (signed only)
   --skip-gates             Skip ./scripts/check.sh (only when already verified)
   --allow-dirty            Allow uncommitted changes in working tree
@@ -33,6 +37,7 @@ while [[ $# -gt 0 ]]; do
       NOTARY_PROFILE="${2:-}"
       shift 2
       ;;
+    --dry-run)       DRY_RUN=1; shift ;;
     --skip-notarize) SKIP_NOTARIZE=1; shift ;;
     --skip-gates)    SKIP_GATES=1; shift ;;
     --allow-dirty)   ALLOW_DIRTY=1; shift ;;
@@ -61,8 +66,12 @@ fi
 PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
 if [[ "$VERSION" != "$PLIST_VERSION" ]]; then
   echo "ERROR: Requested version ($VERSION) does not match Resources/Info.plist ($PLIST_VERSION)." >&2
+  echo "Hint: Run './scripts/changelog.sh release $VERSION' to update CHANGELOG.md and Info.plist first." >&2
   exit 1
 fi
+
+echo "==> Validating CHANGELOG.md for version $VERSION..."
+./scripts/changelog.sh check --version "$VERSION"
 
 if [[ "$ALLOW_DIRTY" != "1" && -n "$(git status --porcelain)" ]]; then
   echo "ERROR: Working tree is dirty. Commit or stash changes first (or pass --allow-dirty)." >&2
@@ -72,6 +81,15 @@ fi
 if [[ "$SKIP_GATES" != "1" ]]; then
   echo "==> Running full verification gates..."
   ./scripts/check.sh
+fi
+
+if [[ "$DRY_RUN" == "1" ]]; then
+  echo ""
+  echo "==> Dry run succeeded for DiskPulse v$VERSION. Release notes preview:"
+  echo "-------------------------------------------------------------------"
+  ./scripts/changelog.sh read "$VERSION"
+  echo "-------------------------------------------------------------------"
+  exit 0
 fi
 
 SIGN_IDENTITY="${DISKPULSE_CODESIGN_IDENTITY:-}"
@@ -146,14 +164,27 @@ if [[ "$SKIP_NOTARIZE" != "1" ]]; then
   spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG_PATH"
 fi
 
-echo "==> Generating SHA256SUMS.txt..."
+echo "==> Generating SHA256SUMS.txt and RELEASE_NOTES.md..."
 (
   cd "$RELEASE_DIR"
   shasum -a 256 "$DMG_NAME" "$ZIP_NAME" > SHA256SUMS.txt
 )
+
+{
+  ./scripts/changelog.sh read "$VERSION"
+  echo ""
+  echo "### Checksums (SHA-256)"
+  echo '```'
+  cat "$RELEASE_DIR/SHA256SUMS.txt"
+  echo '```'
+} > "$RELEASE_DIR/RELEASE_NOTES.md"
 
 echo ""
 echo "==> Release artifacts ready in $RELEASE_DIR:"
 ls -lh "$RELEASE_DIR"
 echo ""
 cat "$RELEASE_DIR/SHA256SUMS.txt"
+echo ""
+echo "==> Next: tag and publish the GitHub Release:"
+echo "    git tag -a v${VERSION} -m \"Release v${VERSION}\" && git push origin v${VERSION}"
+echo "    gh release create v${VERSION} \"$DMG_PATH\" \"$ZIP_PATH\" \"$RELEASE_DIR/SHA256SUMS.txt\" --title \"DiskPulse v${VERSION}\" --notes-file \"$RELEASE_DIR/RELEASE_NOTES.md\""
