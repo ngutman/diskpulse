@@ -11,6 +11,7 @@ All notable changes to DiskPulse are documented in this file.
 - **BloodCore & AlertEngine:** Simplified the BloodCore C-ABI and `AlertEngine` batching, and renamed `BloodParityTests` to `BloodCoreTests` (#8).
 
 ### Fixed
+- **Top Movers & Scanner:** Surface new large movers, stop `ENOTDIR` probe rescan loops, and clarify Top Movers copy (#11).
 - **Trends:** Anchored net storage change to the opening baseline median for more accurate trend deltas (#10).
 - **What Changed & Menu Bar:** Show "Not in latest scan" for absent baseline movers instead of stale/misleading sizes (#9).
 
