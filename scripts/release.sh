@@ -14,9 +14,9 @@ usage() {
   cat <<'USAGE'
 Usage: ./scripts/release.sh <version> [options]
 
-Builds a universal (arm64 + x86_64) DiskPulse.app, signs with Developer ID +
-hardened runtime + secure timestamp, notarizes & staples via Apple notarytool,
-packages .dmg + .zip, and generates SHA256SUMS.txt in dist/release/.
+Builds an Apple Silicon (arm64) DiskPulse.app powered by BloodCore, signs with
+Developer ID + hardened runtime + secure timestamp, notarizes & staples via Apple
+notarytool, packages .dmg + .zip, and generates SHA256SUMS.txt in dist/release/.
 
 Options:
   --notary-profile <name>  Keychain profile for xcrun notarytool (default: diskpulse-notary)
@@ -84,16 +84,16 @@ if [[ -z "$SIGN_IDENTITY" || "$SIGN_IDENTITY" != Developer\ ID\ Application:* ]]
   exit 1
 fi
 
-echo "==> Building universal DiskPulse $VERSION (arm64 + x86_64)..."
-./scripts/bundle-app.sh release --universal --notarize-sign
+echo "==> Building Apple Silicon DiskPulse $VERSION (arm64)..."
+./scripts/bundle-app.sh release --notarize-sign
 codesign --verify --deep --strict --verbose=2 dist/DiskPulse.app
 
 RELEASE_DIR="$ROOT_DIR/dist/release"
 rm -rf "$RELEASE_DIR"
 mkdir -p "$RELEASE_DIR"
 
-ZIP_NAME="DiskPulse-${VERSION}-universal.zip"
-DMG_NAME="DiskPulse-${VERSION}-universal.dmg"
+ZIP_NAME="DiskPulse-${VERSION}-arm64.zip"
+DMG_NAME="DiskPulse-${VERSION}-arm64.dmg"
 ZIP_PATH="$RELEASE_DIR/$ZIP_NAME"
 DMG_PATH="$RELEASE_DIR/$DMG_NAME"
 

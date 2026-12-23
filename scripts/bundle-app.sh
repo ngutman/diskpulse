@@ -9,7 +9,10 @@ NOTARIZE_SIGN="${DISKPULSE_SIGN_TIMESTAMP:-0}"
 for arg in "$@"; do
   case "$arg" in
     debug|release) CONFIG="$arg" ;;
-    --universal)   UNIVERSAL=1 ;;
+    --universal)
+      echo "ERROR: Pure Blood staticlib currently supports Apple Silicon (arm64) only." >&2
+      exit 64
+      ;;
     --notarize-sign) NOTARIZE_SIGN=1 ;;
     --help|-h)
       echo "Usage: ./scripts/bundle-app.sh [debug|release] [--universal] [--notarize-sign]"
@@ -29,13 +32,21 @@ CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
 
-ARCH_FLAGS=()
-if [[ "$UNIVERSAL" == "1" ]]; then
-  ARCH_FLAGS=(--arch arm64 --arch x86_64)
-  echo "==> Building $APP_NAME ($CONFIG, universal arm64 + x86_64)..."
-else
-  echo "==> Building $APP_NAME ($CONFIG)..."
+BLOOD_BIN="${BLOOD_BIN:-$(command -v blood || echo "$HOME/.blood/bin/blood")}"
+if [[ ! -x "$BLOOD_BIN" ]]; then
+  echo "ERROR: Blood compiler not found (set BLOOD_BIN or install to ~/.blood/bin/blood)." >&2
+  exit 1
 fi
+
+echo "==> Building BloodCore static library (arm64, release)..."
+(
+  cd "$ROOT_DIR/BloodCore"
+  mkdir -p build
+  "$BLOOD_BIN" build diskpulse_blood --release --emit staticlib --emit-header build/diskpulse_blood.h -o build/libdiskpulse_blood.a
+)
+
+ARCH_FLAGS=(--arch arm64)
+echo "==> Building $APP_NAME ($CONFIG, arm64)..."
 
 cd "$ROOT_DIR"
 swift build -c "$CONFIG" "${ARCH_FLAGS[@]}" --product "$APP_NAME"

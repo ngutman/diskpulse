@@ -2,6 +2,18 @@
 
 All notable changes to DiskPulse are documented in this file.
 
+## [0.3.0] — 2026-12-23
+
+### Changed
+- **Pure Blood Core Engine (`BloodCore`):** Migrated the core APFS metadata scanner, rule classification engine, delta computation engine, and alert evaluation engine to [Blood](https://github.com/anomalyco/blood) (`libdiskpulse_blood.a`), keeping DiskPulse's native macOS Tahoe Glass SwiftUI/AppKit UI and `libsqlite3` persistence.
+- **Performance & Memory (Apple Silicon `arm64`):** ~14× faster rule classification (9.5× less RAM), ~10× faster delta computation (~3.4× less RAM), ~2× faster in-app APFS scans, and ~34–40% lower user CPU / ~30% lower peak RSS on full `/System/Volumes/Data` scans.
+- **Apple Silicon (`arm64`) Release Packaging:** `bundle-app.sh` now automatically builds `BloodCore/build/libdiskpulse_blood.a` and packages native `arm64` builds.
+
+### Fixed
+- Emit opaque `.app` / `.framework` / `.photoslibrary` / `.xcarchive` bundles as single top-level nodes and attribute depth-1 expanded parent remainders (`Applications · other`, `Library · other`, `Users · other`) instead of rolling them into `Data · other`.
+- Preserve descendant FSEvents when a protected mega-parent boundary (`~`, `~/Library`, `/System/Volumes/Data`) receives a simultaneous direct-file event, preventing missed live deltas under shallow boundary scans.
+- Handle `SIGTERM` cleanly in the menu-bar (`LSUIElement`) app delegate so coalesced SQLite state (`current_items`, `lastFSEventId`) flushes cleanly on shutdown.
+
 ## [0.2.0] — 2026-12-22
 
 ### Added
