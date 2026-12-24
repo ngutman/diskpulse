@@ -38,12 +38,25 @@ if [[ ! -x "$BLOOD_BIN" ]]; then
   exit 1
 fi
 
-echo "==> Building BloodCore static library (arm64, release)..."
-(
-  cd "$ROOT_DIR/BloodCore"
-  mkdir -p build
-  "$BLOOD_BIN" build diskpulse_blood --release --emit staticlib --emit-header build/diskpulse_blood.h -o build/libdiskpulse_blood.a
-)
+BLOOD_LIB="$ROOT_DIR/BloodCore/build/libdiskpulse_blood.a"
+BLOOD_HDR="$ROOT_DIR/BloodCore/build/diskpulse_blood.h"
+NEED_BLOOD_BUILD=0
+if [[ "${DISKPULSE_FORCE_BLOOD_REBUILD:-0}" == "1" || ! -f "$BLOOD_LIB" || ! -f "$BLOOD_HDR" ]]; then
+  NEED_BLOOD_BUILD=1
+elif [[ -n "$(find "$ROOT_DIR/BloodCore" -maxdepth 4 \( -name '*.blood' -o -name 'Blood.toml' \) -newer "$BLOOD_LIB" 2>/dev/null | head -n 1)" ]]; then
+  NEED_BLOOD_BUILD=1
+fi
+
+if [[ "$NEED_BLOOD_BUILD" == "1" ]]; then
+  echo "==> Building BloodCore static library (arm64, release)..."
+  (
+    cd "$ROOT_DIR/BloodCore"
+    mkdir -p build
+    "$BLOOD_BIN" build diskpulse_blood --release --emit staticlib --emit-header build/diskpulse_blood.h -o build/libdiskpulse_blood.a
+  )
+else
+  echo "==> BloodCore static library up to date (skipping rebuild)."
+fi
 
 ARCH_FLAGS=(--arch arm64)
 echo "==> Building $APP_NAME ($CONFIG, arm64)..."
@@ -74,11 +87,15 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS/Info.plist"
 
-# Generate crisp minimalist Tahoe Glass AppIcon.icns using CoreGraphics + iconutil
-ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
-mkdir -p "$ICONSET_DIR"
+# Generate (or reuse cached) Tahoe Glass AppIcon.icns using CoreGraphics + iconutil
+CACHED_ICNS="$ROOT_DIR/.build/AppIcon.icns"
+if [[ -s "$CACHED_ICNS" && ! "$ROOT_DIR/scripts/bundle-app.sh" -nt "$CACHED_ICNS" ]]; then
+  cp "$CACHED_ICNS" "$RES_DIR/AppIcon.icns"
+else
+  ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
+  mkdir -p "$ICONSET_DIR"
 
-swift - "$ICONSET_DIR" <<'SWIFT'
+  swift - "$ICONSET_DIR" <<'SWIFT'
 import AppKit
 import Foundation
 
@@ -176,10 +193,15 @@ for (px, name) in sizes {
 }
 SWIFT
 
-if command -v iconutil >/dev/null 2>&1; then
-  iconutil -c icns "$ICONSET_DIR" -o "$RES_DIR/AppIcon.icns"
+  if command -v iconutil >/dev/null 2>&1; then
+    mkdir -p "$(dirname "$CACHED_ICNS")"
+    TMP_ICNS="$(dirname "$CACHED_ICNS")/AppIcon.tmp.$$.icns"
+    iconutil -c icns "$ICONSET_DIR" -o "$TMP_ICNS"
+    mv -f "$TMP_ICNS" "$CACHED_ICNS"
+    cp "$CACHED_ICNS" "$RES_DIR/AppIcon.icns"
+  fi
+  rm -rf "$(dirname "$ICONSET_DIR")"
 fi
-rm -rf "$(dirname "$ICONSET_DIR")"
 
 SIGN_IDENTITY="${DISKPULSE_CODESIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then

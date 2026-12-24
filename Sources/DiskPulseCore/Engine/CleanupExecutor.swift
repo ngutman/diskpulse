@@ -169,6 +169,7 @@ package actor CleanupExecutor: CleanupStore {
     private var imageCheck: Task<[String]?, Never>?
     private var imageProbe: @Sendable () async -> [String]? = { await APFSVolumeCollector.attachedDiskImages() }
     private var readingProbe: (@Sendable () async -> CleanupReading?)?
+    private var idleCheck: @Sendable (String) throws -> Void = { try CleanupExecutor.ensureIdle($0) }
     private var entryLimit = 12_000
     private var projectLimit = 200
 
@@ -188,6 +189,7 @@ package actor CleanupExecutor: CleanupStore {
     #if DEBUG
     private var forceLegacyCheck = false
     func useLegacyCheck() { forceLegacyCheck = true }
+    func useRealIdleCheck() { idleCheck = { try Self.ensureIdle($0) } }
     func setImageProbe(_ probe: @escaping @Sendable () async -> [String]?) { imageProbe = probe }
     func setLimits(entries: Int, projects: Int) { entryLimit = entries; projectLimit = projects }
     private var beforeClaim: (@Sendable () throws -> Void)?
@@ -196,14 +198,50 @@ package actor CleanupExecutor: CleanupStore {
     private var beforeUnlink: (@Sendable () -> Void)?
     func setBeforeUnlink(_ hook: @escaping @Sendable () -> Void) { beforeUnlink = hook }
     /// Isolated fixtures use the same descriptor operations, including their own .Trash.
-    /// Avoid spawning external `hdiutil`/`diskutil` subprocesses by default in unit fixtures;
-    /// tests covering mounted images override `imageProbe` explicitly.
+    /// Avoid spawning external `hdiutil`/`diskutil` subprocesses and system-wide `PROC_ALL_PIDS`
+    /// scans by default in unit fixtures; dedicated tests override `imageProbe` or call `useRealIdleCheck()`.
     init(fixtureHome: String, exclusions: [String] = [], beforeClaim: (@Sendable () throws -> Void)? = nil) {
         self.beforeClaim = beforeClaim
         home = fixtureHome
         self.exclusions = CleanupExclusions(home: home, paths: exclusions)
         imageProbe = { [] }
         readingProbe = { CleanupReading(container: "fixture", capacity: 1_000_000_000_000, free: 500_000_000_000) }
+        idleCheck = { try Self.ensureIdleInCurrentProcess($0) }
+    }
+
+    /// Fast current-process open-FD check for isolated temp fixtures (avoids 400ms system-wide `PROC_ALL_PIDS` walks).
+    private static func ensureIdleInCurrentProcess(_ path: String) throws {
+        var target = stat()
+        guard lstat(path, &target) == 0 else {
+            throw Blocked("File in use or activity could not be checked.")
+        }
+        let pid = getpid()
+        let bufferSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard bufferSize >= 0 else {
+            throw Blocked("File in use or activity could not be checked.")
+        }
+        let count = Int(bufferSize) / MemoryLayout<proc_fdinfo>.stride
+        guard count > 0 else { return }
+        // Add headroom so concurrent parallel tests opening FDs between calls don't cut the list short.
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: count + 64)
+        let bytesRead = fds.withUnsafeMutableBytes { buf in
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buf.baseAddress, Int32(buf.count))
+        }
+        guard bytesRead >= 0 else {
+            throw Blocked("File in use or activity could not be checked.")
+        }
+        let actualCount = Int(bytesRead) / MemoryLayout<proc_fdinfo>.stride
+        for i in 0..<actualCount where fds[i].proc_fdtype == PROX_FDTYPE_VNODE {
+            var vnodeInfo = vnode_fdinfowithpath()
+            let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+            let got = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &vnodeInfo, size)
+            guard got == size else { continue }
+            if (vnodeInfo.pfi.fi_openflags & UInt32(O_EVTONLY)) != 0 { continue }
+            let vi = vnodeInfo.pvip.vip_vi.vi_stat
+            if dev_t(vi.vst_dev) == target.st_dev && ino_t(vi.vst_ino) == target.st_ino {
+                throw Blocked("File in use or activity could not be checked.")
+            }
+        }
     }
     #endif
 
@@ -461,7 +499,8 @@ package actor CleanupExecutor: CleanupStore {
             throw Blocked("File changed since selection.")
         }
         // The process walk is blocking. Independent reviews can run it off the store actor.
-        try await Task.detached(priority: .userInitiated) { try Self.ensureIdle(full) }.value
+        let checkIdle = idleCheck
+        try await Task.detached(priority: .userInitiated) { try checkIdle(full) }.value
         return (dir, fresh)
     }
 
@@ -618,7 +657,7 @@ package actor CleanupExecutor: CleanupStore {
             } else {
                 flags = 0
             }
-            if flags == 0 || record.stamp.isDirectory { try Self.ensureIdle(holding.path + "/" + name) }
+            if flags == 0 || record.stamp.isDirectory { try idleCheck(holding.path + "/" + name) }
             let committed: Void? = try exclusions.allowing(paths, includesSubtrees: record.stamp.isDirectory) {
                 if let generation, Self.writeGeneration(pin) != generation {
                     throw Blocked("File changed during the move.")

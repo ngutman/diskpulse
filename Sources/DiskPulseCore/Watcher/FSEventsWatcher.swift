@@ -157,11 +157,17 @@ public final class FSEventsWatcher: FileWatching, @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.diskpulse.fsevents", qos: .utility)
     private let key = DispatchSpecificKey<Bool>()
     private let debounceSeconds: TimeInterval
+    private let streamLatency: TimeInterval
     private var stream: FSEventStreamRef?
     private var sink: EventSink?
 
-    public init(debounceSeconds: TimeInterval = 2.0) {
-        self.debounceSeconds = max(0.1, debounceSeconds)
+    public convenience init(debounceSeconds: TimeInterval = 2.0) {
+        self.init(debounceSeconds: debounceSeconds, streamLatency: 3.0)
+    }
+
+    public init(debounceSeconds: TimeInterval, streamLatency: TimeInterval) {
+        self.debounceSeconds = max(0.05, debounceSeconds)
+        self.streamLatency = max(0.05, streamLatency)
         queue.setSpecific(key: key, value: true)
     }
     deinit { stop() }
@@ -193,7 +199,7 @@ public final class FSEventsWatcher: FileWatching, @unchecked Sendable {
             guard let created = FSEventStreamCreate(nil, { _, info, count, paths, flags, ids in
                 guard let info else { return }
                 Unmanaged<EventSink>.fromOpaque(info).takeUnretainedValue().receive(count, paths, flags, ids)
-            }, &context, paths as CFArray, sinceEventId ?? UInt64(kFSEventStreamEventIdSinceNow), 3.0, flags)
+            }, &context, paths as CFArray, sinceEventId ?? UInt64(kFSEventStreamEventIdSinceNow), streamLatency, flags)
             else { throw POSIXError(.EIO) }
             FSEventStreamSetDispatchQueue(created, queue)
             guard FSEventStreamStart(created) else {
