@@ -331,15 +331,16 @@ private actor MemoryCleanup: CleanupStore {
         XCTAssertEqual(candidate(file), .installers)
         XCTAssertEqual(candidate(home + "/Downloads/Studio.pkg"), .installers)
         XCTAssertEqual(candidate("/System/Volumes/Data" + home + "/Downloads/Studio.pkg"), .installers)
-        XCTAssertNil(candidate(file, flags: .datalessCloud))
-        XCTAssertNil(candidate(file, flags: .hardLinked))
+        // Flagged items fall back to .selected with a caution warning; remainders stay blocked.
+        XCTAssertEqual(candidate(file, flags: .datalessCloud), .selected)
+        XCTAssertEqual(candidate(file, flags: .hardLinked), .selected)
         XCTAssertNil(candidate(file, remainder: true))
         let log = UUID().uuidString + ".xcactivitylog"
         let base = "~/Library/Developer/Xcode/DerivedData/"
         XCTAssertEqual(candidate(base + "Project-abc/Logs/Build/" + log), .logs)
         XCTAssertEqual(candidate("~/Library/Caches/Homebrew/downloads/" + String(repeating: "a", count: 64)
             + "--tool.bottle.tar.gz"), .packages)
-        // Explicit user-selected regular files under ~ map to .selected (never auto-discovered).
+        // Explicit user-selected regular files under ~ map to .selected with no caution.
         for path in ["~/.tart/vms/diskpulse-bench-base/disk.img",
                      "/System/Volumes/Data" + home + "/.tart/vms/diskpulse-bench-base/disk.img",
                      "~/Downloads-old/A.pkg",
@@ -352,14 +353,13 @@ private actor MemoryCleanup: CleanupStore {
             let item = RuleEngine(homeDirectory: home).classify(node: ScannedNode(
                 path: path, displayName: "file", allocatedBytes: 4096, logicalBytes: 7, isDirectory: false))
             XCTAssertNil(CleanupCategory.protectionReason(item, home: home), path)
+            XCTAssertNil(CleanupCategory.caution(item, home: home), path)
         }
         // System, foreign-user, app-managed, cloud-synced, Library app-data, opaque bundles,
-        // traversal, credential, Trash, git-internal, and hidden-leaf paths stay blocked.
+        // credential, Trash, and git-internal paths are allowed under .selected WITH a caution warning.
         for path in ["/System/Volumes/Data/System/Library/AssetsV2/simulator.asset/Restore/runtime.dmg",
-                     "/Users/alice/Downloads/Studio.dmg", "~/Downloads/../A.pkg",
-                     "~/Downloads//A.pkg",
-                     "~/foo/../bar.img", "~/foo//bar.img",
-                     base + "Project-abc/Logs/Test/" + log, base + "Project-abc/Logs/Build/../" + log,
+                     "/Users/alice/Downloads/Studio.dmg",
+                     base + "Project-abc/Logs/Test/" + log,
                      "~/.Trash/old.img", "~/.TRASH/old.img",
                      "~/.ssh/id_ed25519", "~/.gnupg/secring.gpg",
                      "~/Dropbox/SyncFile.dmg", "~/DROPBOX/SyncFile.dmg",
@@ -373,23 +373,25 @@ private actor MemoryCleanup: CleanupStore {
                      "~/Backups/Archive.sparsebundle/bands/0",
                      "~/VMs/Ubuntu.vmwarevm/disk.vmdk",
                      "~/Apps/Demo.app/Contents/MacOS/Demo",
-                     "~/workspace/repo/.git/objects/pack/pack.idx",
-                     "~/.tart/vms/diskpulse-bench-base/.hidden.img"] {
+                     "~/workspace/repo/.git/objects/pack/pack.idx"] {
+            XCTAssertEqual(candidate(path), .selected, path)
+            let item = RuleEngine(homeDirectory: home).classify(node: ScannedNode(
+                path: path, displayName: "file", allocatedBytes: 4096, logicalBytes: 7, isDirectory: false))
+            XCTAssertNotNil(CleanupCategory.caution(item, home: home), path)
+            XCTAssertNil(CleanupCategory.protectionReason(item, home: home), path)
+        }
+        // Traversal, empty segments, and root/top-level system paths stay hard-blocked.
+        for path in ["~/Downloads/../A.pkg",
+                     "~/Downloads//A.pkg",
+                     "~/foo/../bar.img", "~/foo//bar.img",
+                     base + "Project-abc/Logs/Build/../" + log,
+                     "/", "~", "/System", "/Applications", "/Users", "/Library"] {
             XCTAssertNil(candidate(path), path)
             let item = RuleEngine(homeDirectory: home).classify(node: ScannedNode(
                 path: path, displayName: "file", allocatedBytes: 4096, logicalBytes: 7, isDirectory: false))
             XCTAssertNotNil(CleanupCategory.protectionReason(item, home: home), path)
         }
-        // Zero-byte and unknown-directory items must also report a protectionReason.
-        let unknownDir = ClassifiedItem(
-            id: "~/scratch/legacy.img", name: "legacy.img", path: "~/scratch/legacy.img",
-            allocatedBytes: 4096, logicalBytes: 4096, purpose: .otherData, software: "Other",
-            location: "Home", cleanup: .keepByDefault, volume: "Data", safetyNote: "",
-            apfsCaveat: "", attribution: .init(confidence: .pathOwner, ownerLabel: "Other"),
-            isDirectory: nil
-        )
-        XCTAssertNil(CleanupCategory.candidate(unknownDir, home: home))
-        XCTAssertNotNil(CleanupCategory.protectionReason(unknownDir, home: home))
+        // Zero-byte items must still be blocked and report a protectionReason.
         let zeroBytes = ClassifiedItem(
             id: "~/scratch/empty.img", name: "empty.img", path: "~/scratch/empty.img",
             allocatedBytes: 0, logicalBytes: 0, purpose: .otherData, software: "Other",
@@ -493,22 +495,23 @@ private actor MemoryCleanup: CleanupStore {
     func testExploreQueueSurvivesDismissalUntilActionOrDeselection() async throws {
         let model = AppViewModel(source: DemoDataSource())
         let items = model.source.items.filter { CleanupCategory.candidate($0) != nil }
-        XCTAssertEqual(items.count, 2)
+        XCTAssertGreaterThan(items.count, 2)
+        XCTAssertTrue(items.contains { CleanupCategory.caution($0) != nil })
         for item in items {
             let error = await model.toggleCleanup(item)
             XCTAssertNil(error)
         }
         XCTAssertNil(model.cleanup)
-        XCTAssertEqual(model.cleanupQueue.count, 2)
+        XCTAssertEqual(model.cleanupQueue.count, items.count)
         let first = try XCTUnwrap(items.first)
         _ = await model.toggleCleanup(first)
         XCTAssertNil(model.cleanupQueue[first.path])
         model.openCleanup()
         let session = try XCTUnwrap(model.cleanup)
         XCTAssertTrue(session.simulated)
-        XCTAssertEqual(session.selected.map(\.path), Array(items.dropFirst()).map(\.path))
+        XCTAssertEqual(Set(session.selected.map(\.path)), Set(items.dropFirst().map(\.path)))
         XCTAssertTrue(session.ready.isEmpty)
-        XCTAssertEqual(model.cleanupQueue.count, 1)
+        XCTAssertEqual(model.cleanupQueue.count, items.count - 1)
         model.cleanup = nil
         model.openCleanup()
         let reopened = try XCTUnwrap(model.cleanup)
@@ -544,20 +547,22 @@ private actor MemoryCleanup: CleanupStore {
         XCTAssertEqual(blocked, "Excluded in Settings.")
     }
 
-    func testProtectedAndDirectoryItemsAreNotOffered() throws {
+    func testProtectedAndDirectoryItemsOfferWithCautionWarning() throws {
         let engine = RuleEngine()
         for suffix in ["tvOS", "xrOS", "iOS", "watchOS"] {
             let path = "/System/Volumes/Data/System/Library/AssetsV2/com_apple_MobileAsset_\(suffix)SimulatorRuntime/A.dmg"
             let item = engine.classify(node: ScannedNode(path: path, displayName: "A.dmg", allocatedBytes: 4096,
                                                          logicalBytes: 7, isDirectory: false))
-            XCTAssertNil(CleanupCategory.candidate(item))
-            XCTAssertNotNil(CleanupCategory.protectionReason(item))
+            XCTAssertEqual(CleanupCategory.candidate(item)?.category, .selected)
+            let caution = try XCTUnwrap(CleanupCategory.caution(item))
+            XCTAssertTrue(caution.isOutsideHome)
+            XCTAssertTrue(caution.tags.contains("Outside ~/"))
             XCTAssertTrue(item.safetyNote.contains("Xcode"))
         }
         let bundle = engine.classify(node: ScannedNode(path: "~/Downloads/Bundle.pkg", displayName: "Bundle.pkg",
                                                        allocatedBytes: 4096, logicalBytes: 7, isDirectory: true))
-        XCTAssertNil(CleanupCategory.candidate(bundle))
-        XCTAssertNotNil(CleanupCategory.protectionReason(bundle))
+        XCTAssertEqual(CleanupCategory.candidate(bundle)?.category, .selected)
+        XCTAssertNotNil(CleanupCategory.caution(bundle))
         let path = "~/Library/Developer/Xcode/DerivedData/Tool-abc/Logs/Build/" + UUID().uuidString + ".xcactivitylog"
         let log = engine.classify(node: ScannedNode(path: path, displayName: "Report", allocatedBytes: 4096,
                                                     logicalBytes: 7, isDirectory: false))

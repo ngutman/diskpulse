@@ -146,7 +146,7 @@ rg_must_be_empty "Cleanup operations must stay inside CleanupExecutor." \
 rg_must_be_empty "Only AppViewModel may create the live cleanup executor." \
   -n --glob '!Sources/DiskPulse/App/AppViewModel.swift' -e 'CleanupExecutor\s*\(' Sources
 rg_must_be_empty "Unexpected removal target in cleanup executor." \
-  -n -P '\bunlinkat\b(?!\(holding\.fd, name, flags\)|\(source\.fd, folder, AT_REMOVEDIR\))' "$CLEANUP_EXECUTOR"
+  -n -P '\bunlinkat\b(?!\(holding\.fd, name, flags\)|\(source\.fd, folder, AT_REMOVEDIR\)|\(dirFD, entry, entryFlags\))' "$CLEANUP_EXECUTOR"
 
 rg_must_be_empty "Stray print()/debugPrint() found in Sources/. Use DiagnosticsRecorder / gated os.Logger." \
   -n -e '(^|[^A-Za-z0-9_])(print|debugPrint)\s*\(' Sources

@@ -165,6 +165,7 @@ struct WhatChangedView: View {
     private func moverRow(_ entry: DeltaEntry, selected: DeltaEntry?,
                           parentHint: String? = nil, sameNameEligible: [DeltaEntry] = []) -> some View {
         let pick = entry.isAbsentFromLatestScan ? nil : CleanupCategory.candidate(entry.item)
+        let caution = pick == nil ? nil : CleanupCategory.caution(entry.item)
         let isQueued = pick.map { model.cleanupQueue[$0.path] != nil } ?? false
         let isPending = pick.map { model.addingToCleanup.contains($0.path) } ?? false
         let lockReason = entry.isAbsentFromLatestScan ? nil : (pick == nil ? CleanupCategory.protectionReason(entry.item) : nil)
@@ -172,6 +173,7 @@ struct WhatChangedView: View {
             eligible: pick != nil,
             queued: isQueued,
             busy: isPending,
+            caution: caution,
             lockReason: lockReason,
             toggle: {
                 Task {
@@ -217,7 +219,7 @@ struct WhatChangedView: View {
         }
         .contextMenu {
             if pick != nil {
-                Button(isQueued ? "Remove from cleanup" : "Add to cleanup") {
+                Button(isQueued ? "Remove from cleanup" : (caution != nil ? "Add to cleanup anyway" : "Add to cleanup")) {
                     Task {
                         if let error = await model.toggleCleanup(entry.item) {
                             queueFeedback = error
@@ -324,6 +326,7 @@ struct RowCleanupControl {
     let eligible: Bool
     let queued: Bool
     let busy: Bool
+    var caution: CleanupCaution? = nil
     let lockReason: String?
     let toggle: () -> Void
 }
@@ -458,35 +461,53 @@ struct StorageRow: View {
     @ViewBuilder
     private func cleanupButton(_ control: RowCleanupControl) -> some View {
         if control.eligible {
+            let isCautioned = control.caution != nil
+            let icon = control.queued ? "checkmark" : (isCautioned ? "exclamationmark" : "plus")
+            let tint = isCautioned ? t.warning : t.accent
+            let fillColor: Color = if control.queued {
+                isCautioned ? t.warning : Color(red: 0.2, green: 0.435, blue: 0.827)
+            } else if isCautioned {
+                t.warning.opacity(hover || selected ? 0.22 : 0.12)
+            } else {
+                hover ? t.selected : t.base
+            }
+            let strokeColor: Color = if control.queued {
+                .clear
+            } else if isCautioned {
+                t.warning.opacity(hover || selected ? 0.65 : 0.42)
+            } else {
+                hover || selected ? t.accent.opacity(0.45) : t.line
+            }
+            let helpText: String = if control.queued {
+                "Remove from cleanup"
+            } else if let caution = control.caution {
+                "\(caution.title) — \(caution.message) Click to add anyway."
+            } else {
+                "Add to cleanup"
+            }
             Button(action: control.toggle) {
-                Image(systemName: control.queued ? "checkmark" : "plus")
+                Image(systemName: icon)
                     .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(control.queued ? Color.white : (hover || selected ? t.accent : t.sub))
+                    .foregroundStyle(control.queued ? Color.white : (isCautioned ? t.warning : (hover || selected ? tint : t.sub)))
                     .frame(width: 24, height: 24)
-                    .background(
-                        control.queued ? Color(red: 0.2, green: 0.435, blue: 0.827) : (hover ? t.selected : t.base),
-                        in: Circle()
-                    )
-                    .overlay(
-                        Circle().strokeBorder(
-                            control.queued ? Color.clear : (hover || selected ? t.accent.opacity(0.45) : t.line),
-                            lineWidth: 0.8
-                        )
-                    )
+                    .background(fillColor, in: Circle())
+                    .overlay(Circle().strokeBorder(strokeColor, lineWidth: 0.8))
             }
             .buttonStyle(.plain)
             .disabled(control.busy)
-            .opacity(control.busy ? 0.45 : (control.queued || hover || selected ? 1 : 0.72))
-            .help(control.queued ? "Remove from cleanup" : "Add to cleanup")
-            .accessibilityLabel(control.queued ? "Remove \(title) from cleanup" : "Add \(title) to cleanup")
+            .opacity(control.busy ? 0.45 : (control.queued || hover || selected ? 1 : 0.78))
+            .help(helpText)
+            .accessibilityLabel(control.queued
+                ? "Remove \(title) from cleanup"
+                : (control.caution.map { "Add \(title) to cleanup (\($0.title))" } ?? "Add \(title) to cleanup"))
         } else {
-            Image(systemName: "lock")
+            Image(systemName: "minus")
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(t.muted)
                 .frame(width: 24, height: 24)
                 .opacity(hover || selected ? 0.65 : 0.35)
-                .help(control.lockReason ?? "Protected item")
-                .accessibilityLabel(control.lockReason ?? "Protected item")
+                .help(control.lockReason ?? "Unavailable for cleanup")
+                .accessibilityLabel(control.lockReason ?? "Unavailable for cleanup")
         }
     }
 }

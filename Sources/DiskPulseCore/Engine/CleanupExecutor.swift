@@ -14,6 +14,7 @@ package actor CleanupExecutor: CleanupStore {
     private struct Fingerprint: Equatable {
         let device: dev_t
         let inode: ino_t
+        let isDirectory: Bool
         let size: off_t
         let blocks: blkcnt_t
         let modified, modifiedNS, born, bornNS: Int
@@ -22,14 +23,30 @@ package actor CleanupExecutor: CleanupStore {
         let group: gid_t
         var changed, changedNS: Int
 
-        init(_ s: stat) throws {
-            guard s.st_mode & S_IFMT == S_IFREG, s.st_uid == geteuid(), s.st_nlink == 1,
-                  s.st_flags & UInt32(SF_DATALESS | UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND) == 0,
-                  s.st_size > 0, s.st_blocks > 0, s.st_blocks <= Int64.max / 512 else {
-                throw Blocked("Not a single local, writable file.")
+        init(_ s: stat, allowProtected: Bool = false) throws {
+            let type = s.st_mode & S_IFMT
+            if allowProtected {
+                guard type == S_IFREG || type == S_IFDIR else {
+                    throw Blocked("Only regular files and folders can be cleaned up.")
+                }
+                guard s.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND) == 0 else {
+                    throw Blocked("Item is locked or protected by macOS flags.")
+                }
+                if type == S_IFREG {
+                    guard s.st_blocks <= Int64.max / 512 else {
+                        throw Blocked("Invalid file size.")
+                    }
+                }
+            } else {
+                guard type == S_IFREG, s.st_uid == geteuid(), s.st_nlink == 1,
+                      s.st_flags & UInt32(SF_DATALESS | UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND) == 0,
+                      s.st_size > 0, s.st_blocks > 0, s.st_blocks <= Int64.max / 512 else {
+                    throw Blocked("Not a single local, writable file.")
+                }
             }
             device = s.st_dev
             inode = s.st_ino
+            isDirectory = (type == S_IFDIR)
             size = s.st_size
             blocks = s.st_blocks
             modified = s.st_mtimespec.tv_sec
@@ -59,7 +76,7 @@ package actor CleanupExecutor: CleanupStore {
         let device: dev_t
 
         init(_ path: String, device: dev_t? = nil, inode: ino_t? = nil, relativeTo parent: Directory? = nil,
-             searchOnly: Bool = false) throws {
+             searchOnly: Bool = false, allowExternalOwner: Bool = false) throws {
             // Trash operations only address individual names. Never request a directory listing there.
             let access = searchOnly ? O_SEARCH : O_RDONLY
             let descriptor = openat(parent?.fd ?? AT_FDCWD, path, access | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY)
@@ -68,7 +85,9 @@ package actor CleanupExecutor: CleanupStore {
                 throw Blocked("Can’t access folder. Check privacy permissions.")
             }
             var s = stat()
-            guard fstat(descriptor, &s) == 0, s.st_uid == geteuid(), s.st_flags & UInt32(SF_DATALESS) == 0,
+            guard fstat(descriptor, &s) == 0,
+                  allowExternalOwner || s.st_uid == geteuid(),
+                  s.st_flags & UInt32(SF_DATALESS) == 0,
                   device == nil || s.st_dev == device, inode == nil || s.st_ino == inode,
                   parent == nil || s.st_mode & 0o077 == 0 else {
                 close(descriptor)
@@ -94,12 +113,12 @@ package actor CleanupExecutor: CleanupStore {
                 s.st_ino == inode && s.st_dev == device
         }
 
-        func file(_ name: String) throws -> Fingerprint {
+        func file(_ name: String, allowProtected: Bool = false) throws -> Fingerprint {
             var s = stat()
             guard fstatat(fd, name, &s, AT_SYMLINK_NOFOLLOW) == 0, s.st_dev == device else {
                 throw Blocked("Missing or inaccessible file.")
             }
-            return try Fingerprint(s)
+            return try Fingerprint(s, allowProtected: allowProtected)
         }
 
         func names(limit: Int) throws -> [String] {
@@ -187,25 +206,88 @@ package actor CleanupExecutor: CleanupStore {
         return Record(file: file, originalFolder: parent.path, originalParent: parent.inode, stamp: stamp)
     }
 
+    private func selectedCandidate(parent: Directory, name: String, displayPath: String,
+                                   bytes: Int64, caution: CleanupCaution?) -> Record? {
+        let full = parent.path + "/" + name
+        guard CleanupCategory.selected.allows(name),
+              let stamp = try? parent.file(name, allowProtected: true),
+              !exclusions.contains(displayPath, includesSubtrees: stamp.isDirectory),
+              !exclusions.contains(full, includesSubtrees: stamp.isDirectory) else { return nil }
+        let file = CleanupFile(
+            category: .selected,
+            path: displayPath,
+            bytes: stamp.isDirectory ? bytes : stamp.blocks * 512,
+            modified: Date(timeIntervalSince1970: Double(stamp.modified)),
+            isDirectory: stamp.isDirectory,
+            caution: caution
+        )
+        return Record(file: file, originalFolder: parent.path, originalParent: parent.inode, stamp: stamp)
+    }
+
+    private func resolvedFilesystemPath(for locationPath: String, rawItemPath: String) -> String {
+        if locationPath.hasPrefix("~/") {
+            return home + locationPath.dropFirst()
+        }
+        var st = stat()
+        if lstat(locationPath, &st) == 0 {
+            return locationPath
+        }
+        if rawItemPath.hasPrefix("/System/Volumes/Data/"), lstat(rawItemPath, &st) == 0 {
+            return rawItemPath
+        }
+        return locationPath
+    }
+
     /// Capture identity at the click. Only a fresh discovery can issue a reviewable ID.
     package func queue(_ item: ClassifiedItem) -> CleanupFile? {
-        var data = stat()
-        guard let location = CleanupCategory.candidate(item, home: home),
-              lstat("/System/Volumes/Data", &data) == 0,
-              let root = try? Directory(home, device: data.st_dev) else { return nil }
-        let full = (home + location.path.dropFirst()) as NSString
-        guard let parent = try? Directory(full.deletingLastPathComponent, device: root.device),
-              let record = candidate(location.category, parent: parent, name: full.lastPathComponent),
-              record.file.bytes == item.allocatedBytes, record.stamp.size == item.logicalBytes else { return nil }
-        if let date = item.modifiedAt {
-            let observed = date.timeIntervalSince1970
-            guard observed.isFinite else { return nil }
-            let modified = Double(record.stamp.modified) + Double(record.stamp.modifiedNS) / 1e9
-            if observed.truncatingRemainder(dividingBy: 1) == 0 {
-                // Full directory scans report whole-second mtime; probeFiles reports sub-second mtime.
-                guard observed == Double(record.stamp.modified) else { return nil }
-            } else {
-                guard abs(observed - modified) < 0.000001 else { return nil }
+        guard let location = CleanupCategory.candidate(item, home: home) else { return nil }
+        if location.category != .selected {
+            var data = stat()
+            guard lstat("/System/Volumes/Data", &data) == 0,
+                  let root = try? Directory(home, device: data.st_dev) else { return nil }
+            let full = (home + location.path.dropFirst()) as NSString
+            guard let parent = try? Directory(full.deletingLastPathComponent, device: root.device),
+                  let record = candidate(location.category, parent: parent, name: full.lastPathComponent),
+                  record.file.bytes == item.allocatedBytes, record.stamp.size == item.logicalBytes else { return nil }
+            if let date = item.modifiedAt {
+                let observed = date.timeIntervalSince1970
+                guard observed.isFinite else { return nil }
+                let modified = Double(record.stamp.modified) + Double(record.stamp.modifiedNS) / 1e9
+                if observed.truncatingRemainder(dividingBy: 1) == 0 {
+                    guard observed == Double(record.stamp.modified) else { return nil }
+                } else {
+                    guard abs(observed - modified) < 0.000001 else { return nil }
+                }
+            }
+            queued[record.file.path] = record
+            return record.file
+        }
+
+        let full = resolvedFilesystemPath(for: location.path, rawItemPath: item.path) as NSString
+        guard let parent = try? Directory(full.deletingLastPathComponent, allowExternalOwner: true),
+              let probeStamp = try? parent.file(full.lastPathComponent, allowProtected: true) else { return nil }
+        if let expectedDir = item.isDirectory {
+            guard probeStamp.isDirectory == expectedDir else { return nil }
+        }
+        let resolvedCaution = CleanupCategory.caution(item, isDirectoryOverride: probeStamp.isDirectory, home: home)
+        guard let record = selectedCandidate(parent: parent, name: full.lastPathComponent,
+                                             displayPath: location.path, bytes: item.allocatedBytes,
+                                             caution: resolvedCaution) else { return nil }
+        if !record.stamp.isDirectory {
+            let isDataless = (record.stamp.flags & UInt32(SF_DATALESS)) != 0
+            if !isDataless {
+                guard record.file.bytes == item.allocatedBytes, record.stamp.size == item.logicalBytes else { return nil }
+            }
+            if let date = item.modifiedAt {
+                let observed = date.timeIntervalSince1970
+                guard observed.isFinite else { return nil }
+                let modified = Double(record.stamp.modified) + Double(record.stamp.modifiedNS) / 1e9
+                if observed.truncatingRemainder(dividingBy: 1) == 0 {
+                    // Full directory scans report whole-second mtime; probeFiles reports sub-second mtime.
+                    guard observed == Double(record.stamp.modified) else { return nil }
+                } else {
+                    guard abs(observed - modified) < 0.000001 else { return nil }
+                }
             }
         }
         queued[record.file.path] = record
@@ -249,9 +331,18 @@ package actor CleanupExecutor: CleanupStore {
         // Explicit picks are not subject to directory order or browsing limits.
         for pick in queued.values {
             guard !Task.isCancelled else { return CleanupInventory() }
-            guard let parent = try? Directory(pick.originalFolder, device: root.device, inode: pick.originalParent),
-                  let fresh = candidate(pick.file.category, parent: parent, name: pick.file.name),
-                  fresh.stamp == pick.stamp else { continue }
+            if pick.file.category == .selected {
+                guard let parent = try? Directory(pick.originalFolder, device: pick.stamp.device,
+                                                  inode: pick.originalParent, allowExternalOwner: true),
+                      let fresh = selectedCandidate(parent: parent, name: pick.file.name,
+                                                    displayPath: pick.file.path, bytes: pick.file.bytes,
+                                                    caution: pick.file.caution),
+                      fresh.stamp == pick.stamp else { continue }
+            } else {
+                guard let parent = try? Directory(pick.originalFolder, device: root.device, inode: pick.originalParent),
+                      let fresh = candidate(pick.file.category, parent: parent, name: pick.file.name),
+                      fresh.stamp == pick.stamp else { continue }
+            }
             records[pick.file.id] = pick
             result.files.append(pick.file)
         }
@@ -333,7 +424,8 @@ package actor CleanupExecutor: CleanupStore {
         let name = record.currentName
         let path = record.trashParent == nil ? record.originalFolder : home + "/.Trash"
         let full = path + "/" + name
-        guard !exclusions.contains(record.file.path), !exclusions.contains(full) else {
+        guard !exclusions.contains(record.file.path, includesSubtrees: stamp.isDirectory),
+              !exclusions.contains(full, includesSubtrees: stamp.isDirectory) else {
             throw Blocked("Excluded in Settings.")
         }
         let checkMounted = record.file.category == .selected || record.file.name.lowercased().hasSuffix(".dmg")
@@ -341,20 +433,25 @@ package actor CleanupExecutor: CleanupStore {
             guard let paths = await mountedImages(review: review) else {
                 throw Blocked("Couldn’t verify mounted disk images.")
             }
+            let normalizedFull = RuleEngine.normalizedPath(full, home: home)
             for image in paths {
                 var s = stat()
-                if image == full || (stat(image, &s) == 0 && s.st_dev == stamp.device && s.st_ino == stamp.inode) {
+                let normalizedImage = RuleEngine.normalizedPath(image, home: home)
+                if image == full || normalizedImage == normalizedFull ||
+                    (stamp.isDirectory && (image.hasPrefix(full + "/") || normalizedImage.hasPrefix(normalizedFull + "/"))) ||
+                    (stat(image, &s) == 0 && s.st_dev == stamp.device && s.st_ino == stamp.inode) {
                     throw Blocked("Eject the mounted image first.")
                 }
             }
         }
         try Task.checkCancellation()
+        let allowProtected = record.file.category == .selected
         let dir = try Directory(path, device: stamp.device, inode: record.trashParent ?? record.originalParent,
-                                searchOnly: record.trashParent != nil)
+                                searchOnly: record.trashParent != nil, allowExternalOwner: allowProtected)
         guard faccessat(dir.fd, ".", W_OK | X_OK, 0) == 0 else {
             throw Blocked("Folder is read-only or not writable.")
         }
-        let fresh = try dir.file(name)
+        let fresh = try dir.file(name, allowProtected: allowProtected)
         // macOS can update ctime asynchronously after a move into Trash. Only accept
         // that difference for our own move, with the original write generation.
         if record.trashParent != nil, record.trashGeneration != nil {
@@ -373,8 +470,9 @@ package actor CleanupExecutor: CleanupStore {
         guard pin >= 0 else { throw Blocked("Unable to verify the selected file.") }
         let generation = Self.writeGeneration(pin)
         var info = stat()
+        let allowProtected = record.file.category == .selected
         guard record.trashGeneration == nil || record.trashGeneration == generation,
-              fstat(pin, &info) == 0, (try? Fingerprint(info)) == stamp else {
+              fstat(pin, &info) == 0, (try? Fingerprint(info, allowProtected: allowProtected)) == stamp else {
             close(pin)
             throw Blocked("File changed since selection.")
         }
@@ -416,13 +514,18 @@ package actor CleanupExecutor: CleanupStore {
             } else {
                 guard !exclusions.contains(home + "/.Trash/" + name) else { throw Blocked("Trash excluded in Settings.") }
                 let destination: Directory
+                let allowProtected = record.file.category == .selected
                 if action == .trash {
-                    guard let trash = try? Directory(home + "/.Trash", device: record.stamp.device, searchOnly: true) else {
+                    if let trash = try? Directory(home + "/.Trash", device: record.stamp.device, searchOnly: true) {
+                        destination = trash
+                    } else if (try? Directory(home + "/.Trash", searchOnly: true)) != nil {
+                        throw Blocked("Can’t move items from another volume to ~/.Trash. Use Delete permanently instead.")
+                    } else {
                         throw Blocked("Can’t access ~/.Trash. Check folder permissions and try again.")
                     }
-                    destination = trash
                 } else {
-                    destination = try Directory(record.originalFolder, device: record.stamp.device, inode: record.originalParent)
+                    destination = try Directory(record.originalFolder, device: record.stamp.device,
+                                                inode: record.originalParent, allowExternalOwner: allowProtected)
                 }
                 let target = try destinationName(record.file.name, in: destination, trash: action == .trash)
                 try commit(record, from: source, pin: pin, generation: generation, operation: .move(destination, target))
@@ -430,7 +533,7 @@ package actor CleanupExecutor: CleanupStore {
                 afterMove?()
                 #endif
                 // A public path can already contain somebody else's file. Never move it back.
-                guard destination.stillAtPath, let moved = try? destination.file(target),
+                guard destination.stillAtPath, let moved = try? destination.file(target, allowProtected: allowProtected),
                       record.stamp.matchesMove(moved) else {
                     let folder = destination.currentPath ?? destination.path
                     let issue = "Destination changed after the move. Check \(folder)/\(target)."
@@ -487,20 +590,22 @@ package actor CleanupExecutor: CleanupStore {
         let folder = ".diskpulse-" + UUID().uuidString
         guard mkdirat(source.fd, folder, 0o700) == 0 else { throw Blocked("Can’t create a private working folder.") }
         defer { _ = unlinkat(source.fd, folder, AT_REMOVEDIR) }
+        let allowProtected = record.file.category == .selected
         let holding = try Directory(folder, device: source.device, relativeTo: source)
-        guard try source.file(name) == record.stamp else { throw Blocked("File changed.") }
+        guard try source.file(name, allowProtected: allowProtected) == record.stamp else { throw Blocked("File changed.") }
         #if DEBUG
         try beforeClaim?()
         #endif
-        let claimed = exclusions.allowing(paths) {
+        let claimed = exclusions.allowing(paths, includesSubtrees: record.stamp.isDirectory) {
             source.stillAtPath && holding.stillAtPath &&
                 renameatx_np(source.fd, name, holding.fd, name, UInt32(RENAME_EXCL)) == 0
         }
         guard claimed == true else {
             throw Blocked(claimed == nil ? "Excluded in Settings." : "Couldn’t secure the selected file.")
         }
+        var partiallyRemoved = false
         do {
-            guard let captured = try? holding.file(name), record.stamp.matchesMove(captured) else {
+            guard let captured = try? holding.file(name, allowProtected: allowProtected), record.stamp.matchesMove(captured) else {
                 throw Blocked("File changed during the move.")
             }
             #if DEBUG
@@ -509,13 +614,18 @@ package actor CleanupExecutor: CleanupStore {
             // For permanent removal, the kernel can check for busy files atomically.
             // Moves and older systems still need the second process walk after the claim.
             let flags: Int32
-            if case .remove = operation { flags = removalFlags } else { flags = 0 }
-            if flags == 0 { try Self.ensureIdle(holding.path + "/" + name) }
-            let committed: Void? = try exclusions.allowing(paths) {
+            if case .remove = operation {
+                flags = record.stamp.isDirectory ? AT_REMOVEDIR : removalFlags
+            } else {
+                flags = 0
+            }
+            if flags == 0 || record.stamp.isDirectory { try Self.ensureIdle(holding.path + "/" + name) }
+            let committed: Void? = try exclusions.allowing(paths, includesSubtrees: record.stamp.isDirectory) {
                 if let generation, Self.writeGeneration(pin) != generation {
                     throw Blocked("File changed during the move.")
                 }
-                guard source.stillAtPath, holding.stillAtPath, (try? holding.file(name)) == captured else {
+                guard source.stillAtPath, holding.stillAtPath,
+                      (try? holding.file(name, allowProtected: allowProtected)) == captured else {
                     throw Blocked("File or folder changed during the move.")
                 }
                 switch operation {
@@ -525,6 +635,11 @@ package actor CleanupExecutor: CleanupStore {
                         throw Blocked(errno == EEXIST ? "Destination already exists. Nothing overwritten." : "Move denied or unavailable.")
                     }
                 case .remove:
+                    if record.stamp.isDirectory {
+                        try Self.preflightDirectoryTree(in: holding.fd, name: name, expectedDevice: source.device, depth: 0)
+                        try Self.removeDirectoryContents(in: holding.fd, name: name, expectedDevice: source.device,
+                                                         fileRemovalFlags: removalFlags, didUnlink: &partiallyRemoved)
+                    }
                     guard unlinkat(holding.fd, name, flags) == 0 else {
                         throw Blocked(errno == EBUSY ? "File in use." : "Deletion failed.")
                     }
@@ -532,11 +647,143 @@ package actor CleanupExecutor: CleanupStore {
             }
             guard committed != nil else { throw Blocked("Excluded in Settings.") }
         } catch {
-            throw rollBack(record, source, holding, reason: (error as? Blocked)?.reason ?? "Operation failed.")
+            throw rollBack(record, source, holding,
+                           reason: (error as? Blocked)?.reason ?? "Operation failed.",
+                           partiallyRemoved: partiallyRemoved)
         }
     }
 
-    private func rollBack(_ record: Record, _ source: Directory, _ holding: Directory, reason: String) -> Blocked {
+    private static let maxDirectoryDepth = 128
+
+    /// Verifies mount boundaries, writability, and flags across a claimed directory tree before unlinking anything.
+    private static func preflightDirectoryTree(in parentFD: Int32, name: String, expectedDevice: dev_t, depth: Int) throws {
+        guard depth <= maxDirectoryDepth else { throw Blocked("Folder nesting is too deep to remove safely.") }
+        let dirFD = openat(parentFD, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+        guard dirFD >= 0 else { throw Blocked("Can’t open folder for removal.") }
+        var dirStat = stat()
+        guard fstat(dirFD, &dirStat) == 0, dirStat.st_dev == expectedDevice else {
+            close(dirFD)
+            throw Blocked("Folder contains a mounted volume or filesystem.")
+        }
+        guard faccessat(dirFD, ".", W_OK | X_OK, 0) == 0 else {
+            close(dirFD)
+            throw Blocked("Permission denied while checking folder contents.")
+        }
+        let subdirs: [String]
+        do {
+            guard let stream = fdopendir(dirFD) else {
+                close(dirFD)
+                throw Blocked("Can’t read folder contents for removal.")
+            }
+            defer { closedir(stream) }
+            var foundSubdirs = [String]()
+            while true {
+                errno = 0
+                guard let entryPtr = readdir(stream) else {
+                    if errno != 0 { throw Blocked("Incomplete folder listing during check.") }
+                    break
+                }
+                let length = Int(entryPtr.pointee.d_namlen)
+                guard let entry = withUnsafeBytes(of: entryPtr.pointee.d_name, {
+                    String(bytes: $0.prefix(length), encoding: .utf8)
+                }) else {
+                    throw Blocked("Folder contains an unreadable filename.")
+                }
+                if entry == "." || entry == ".." { continue }
+                var st = stat()
+                guard fstatat(dirFD, entry, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    throw Blocked("Folder contents changed during check.")
+                }
+                guard st.st_dev == expectedDevice else {
+                    throw Blocked("Folder contains a mounted volume or filesystem.")
+                }
+                guard st.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND) == 0 else {
+                    throw Blocked("Folder contains a locked or macOS-protected item.")
+                }
+                if (st.st_mode & S_IFMT) == S_IFDIR {
+                    foundSubdirs.append(entry)
+                }
+            }
+            subdirs = foundSubdirs
+        }
+        // Stream is closed before recursing to avoid FD exhaustion on deep trees.
+        if !subdirs.isEmpty {
+            let reopenFD = openat(parentFD, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+            guard reopenFD >= 0 else { throw Blocked("Folder changed during check.") }
+            defer { close(reopenFD) }
+            for sub in subdirs {
+                try preflightDirectoryTree(in: reopenFD, name: sub, expectedDevice: expectedDevice, depth: depth + 1)
+            }
+        }
+    }
+
+    /// Recursively empties a directory that has already been privately claimed inside `holding.fd`.
+    private static func removeDirectoryContents(in parentFD: Int32, name: String, expectedDevice: dev_t,
+                                                fileRemovalFlags: Int32, didUnlink: inout Bool, depth: Int = 0) throws {
+        guard depth <= maxDirectoryDepth else { throw Blocked("Folder nesting is too deep to remove safely.") }
+        let entries: [(name: String, isSubdir: Bool, isRegularFile: Bool)]
+        do {
+            let listFD = openat(parentFD, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+            guard listFD >= 0 else { throw Blocked("Can’t open folder for removal.") }
+            var dirStat = stat()
+            guard fstat(listFD, &dirStat) == 0, dirStat.st_dev == expectedDevice else {
+                close(listFD)
+                throw Blocked("Folder contains a mounted volume or filesystem.")
+            }
+            guard let stream = fdopendir(listFD) else {
+                close(listFD)
+                throw Blocked("Can’t read folder contents for removal.")
+            }
+            defer { closedir(stream) }
+            var collected = [(name: String, isSubdir: Bool, isRegularFile: Bool)]()
+            while true {
+                errno = 0
+                guard let entryPtr = readdir(stream) else {
+                    if errno != 0 { throw Blocked("Incomplete folder listing during removal.") }
+                    break
+                }
+                let length = Int(entryPtr.pointee.d_namlen)
+                guard let entry = withUnsafeBytes(of: entryPtr.pointee.d_name, {
+                    String(bytes: $0.prefix(length), encoding: .utf8)
+                }) else {
+                    throw Blocked("Folder contains an unreadable filename.")
+                }
+                if entry == "." || entry == ".." { continue }
+                var st = stat()
+                guard fstatat(listFD, entry, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    throw Blocked("Folder contents changed during removal.")
+                }
+                guard st.st_dev == expectedDevice else {
+                    throw Blocked("Folder contains a mounted volume or filesystem.")
+                }
+                let type = st.st_mode & S_IFMT
+                collected.append((entry, type == S_IFDIR, type == S_IFREG))
+            }
+            entries = collected
+        }
+        // Stream is closed before recursing or removing entries to avoid iteration races and FD exhaustion.
+        let dirFD = openat(parentFD, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+        guard dirFD >= 0 else { throw Blocked("Can’t open folder for removal.") }
+        defer { close(dirFD) }
+        for item in entries {
+            let entry = item.name
+            if item.isSubdir {
+                try removeDirectoryContents(in: dirFD, name: entry, expectedDevice: expectedDevice,
+                                            fileRemovalFlags: fileRemovalFlags, didUnlink: &didUnlink, depth: depth + 1)
+            }
+            let entryFlags: Int32 = item.isSubdir ? AT_REMOVEDIR : (item.isRegularFile ? fileRemovalFlags : 0)
+            guard unlinkat(dirFD, entry, entryFlags) == 0 else {
+                throw Blocked(errno == EBUSY ? "File in use inside folder." :
+                    (errno == EACCES || errno == EPERM
+                        ? "Permission denied while removing folder contents."
+                        : "Deletion failed while removing folder contents."))
+            }
+            didUnlink = true
+        }
+    }
+
+    private func rollBack(_ record: Record, _ source: Directory, _ holding: Directory, reason: String,
+                          partiallyRemoved: Bool = false) -> Blocked {
         let name = record.currentName
         guard renameatx_np(holding.fd, name, source.fd, name, UInt32(RENAME_EXCL)) == 0 else {
             let location = holding.currentPath.map { "\($0)/\(name)" } ??
@@ -545,7 +792,15 @@ package actor CleanupExecutor: CleanupStore {
             records[record.file.id]?.recoveryIssue = issue
             return Blocked(issue)
         }
-        guard source.stillAtPath, let restored = try? source.file(name), record.stamp.matchesMove(restored) else {
+        if partiallyRemoved {
+            let folder = source.currentPath ?? source.path
+            let issue = reason + " Some contents were removed before stopping. Check \(folder)/\(name)."
+            records[record.file.id]?.recoveryIssue = issue
+            return Blocked(issue)
+        }
+        guard source.stillAtPath,
+              let restored = try? source.file(name, allowProtected: record.file.category == .selected),
+              record.stamp.matchesMove(restored) else {
             let folder = source.currentPath ?? source.path
             let issue = reason + " The entry was moved back, but its identity or location changed. Check \(folder)/\(name)."
             records[record.file.id]?.recoveryIssue = issue

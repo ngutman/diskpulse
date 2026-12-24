@@ -136,17 +136,31 @@ struct ItemInspectorView: View {
         let actions = provider.actions(for: item, mode: model.source.monitoringMode)
         let path = (item.path as NSString).expandingTildeInPath
         let pick = isAbsentFromLatestScan ? nil : CleanupCategory.candidate(item)
+        let caution = pick == nil ? nil : CleanupCategory.caution(item)
         return VStack(alignment: .leading, spacing: 8) {
+            if let caution {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(caution.title, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(t.warning)
+                    Text(caution.message)
+                        .font(.system(size: 11.5)).foregroundStyle(t.sub).lineSpacing(2.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .panel(t.warning.opacity(0.09), border: t.warning.opacity(0.38))
+            }
             if let pick {
                 let queued = model.cleanupQueue[pick.path] != nil
                 HStack(spacing: 7) {
                     Button {
                         Task { feedback = await model.toggleCleanup(item) }
                     } label: {
-                        Label(queued ? "Remove from cleanup" : "Add to cleanup",
-                              systemImage: queued ? "checkmark.circle.fill" : "plus.circle")
+                        Label(queued ? "Remove from cleanup" : (caution != nil ? "Add to cleanup anyway" : "Add to cleanup"),
+                              systemImage: queued ? "checkmark.circle.fill" : (caution != nil ? "exclamationmark.triangle" : "plus.circle"))
                     }
-                    .buttonStyle(GlassButton(primary: !queued))
+                    .buttonStyle(GlassButton(primary: !queued && caution == nil))
                     .disabled(model.addingToCleanup.contains(pick.path))
                     if queued {
                         Button("Open cleanup…") { model.openCleanup(pick.category) }.buttonStyle(GlassButton(primary: true))
@@ -159,12 +173,12 @@ struct ItemInspectorView: View {
                 Button("Browse \(location.category.rawValue.lowercased())…") { model.openCleanup(location.category) }
                     .buttonStyle(GlassButton())
             } else if !isAbsentFromLatestScan, let reason = CleanupCategory.protectionReason(item) {
-                Label(reason, systemImage: "lock").font(.caption).foregroundStyle(t.sub)
+                Label(reason, systemImage: "info.circle").font(.caption).foregroundStyle(t.sub)
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 6) {
                 ForEach(actions.filter { $0.isPrimary || $0.kind == .revealInFinder }) { action in
-                    actionButton(action, emphasize: pick == nil)
+                    actionButton(action, emphasize: pick == nil || caution != nil)
                 }
                 if path.hasPrefix("/") {
                     Button("Copy Path") { copy(path) }.buttonStyle(GlassButton())
@@ -174,7 +188,7 @@ struct ItemInspectorView: View {
                 }
             }
             ForEach(actions.filter { $0.kind == .copyDiagnosticCommand }) { action in actionButton(action) }
-            if let pick, pick.category == .selected {
+            if let pick, pick.category == .selected, caution == nil {
                 Label("Added under Added by you. Checked for open handles and mounted images before Trash or delete.",
                       systemImage: "shield")
                     .font(.caption).foregroundStyle(t.muted)
