@@ -309,7 +309,9 @@ actor CleanupDemo: CleanupStore {
             return existing
         }
         let file = CleanupFile(category: pick.category, path: pick.path, bytes: item.allocatedBytes,
-                               modified: item.modifiedAt ?? .now)
+                               modified: item.modifiedAt ?? .now,
+                               isDirectory: item.isDirectory == true,
+                               caution: CleanupCategory.caution(item))
         extraQueued[pick.path] = file
         return file
     }

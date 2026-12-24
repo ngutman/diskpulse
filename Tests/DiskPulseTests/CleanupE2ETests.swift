@@ -964,5 +964,196 @@ import os
         let queued = await store.queue(item)
         XCTAssertNil(queued)
     }
+
+    func testDirectoryBundleTrashRestoreAndPermanentDelete() async throws {
+        let home = try fixture()
+        let appBundle = home.appendingPathComponent("Apps/Demo.app")
+        let nestedDir = appBundle.appendingPathComponent("Contents/MacOS")
+        let siblingBundle = home.appendingPathComponent("Apps/Keep.app")
+        try manager.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try manager.createDirectory(at: siblingBundle, withIntermediateDirectories: true)
+        let binary = try write(home, "Apps/Demo.app/Contents/MacOS/Demo", "macho-payload")
+        let keepFile = try write(home, "Apps/Keep.app/keep.txt", "untouched")
+
+        let item = RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+            path: "~/Apps/Demo.app",
+            displayName: "Demo.app",
+            allocatedBytes: 12_288,
+            logicalBytes: 12_288,
+            isDirectory: true
+        ))
+        let store = CleanupExecutor(fixtureHome: home.path)
+        let queuedRaw = await store.queue(item)
+        let queued = try XCTUnwrap(queuedRaw)
+        XCTAssertEqual(queued.category, .selected)
+        XCTAssertTrue(queued.isDirectory)
+        XCTAssertEqual(queued.caution?.tags.contains("App bundle"), true)
+
+        // Move bundle to Trash and Put Back.
+        let session = CleanupSession(store: store, category: .selected, queued: [queued.id])
+        await session.load()
+        await session.review()
+        XCTAssertEqual(session.ready.map(\.id), [queued.id])
+        await session.execute(.trash)
+        XCTAssertFalse(manager.fileExists(atPath: appBundle.path))
+        XCTAssertEqual(session.pendingTrash.map(\.id), [queued.id])
+
+        await session.execute(.restore)
+        XCTAssertTrue(session.pendingTrash.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: binary), Data("macho-payload".utf8))
+
+        // Re-queue and permanently delete recursively.
+        let store2 = CleanupExecutor(fixtureHome: home.path)
+        let queued2Raw = await store2.queue(item)
+        let queued2 = try XCTUnwrap(queued2Raw)
+        let session2 = CleanupSession(store: store2, category: .selected, queued: [queued2.id])
+        await session2.load()
+        await session2.review()
+        session2.confirmDeletion()
+        await session2.execute(.delete)
+        XCTAssertEqual(session2.succeeded.map(\.id), [queued2.id])
+        XCTAssertFalse(manager.fileExists(atPath: appBundle.path))
+        XCTAssertEqual(try Data(contentsOf: keepFile), Data("untouched".utf8))
+    }
+
+    func testProtectedGitAndOutsideHomeItemsCanBeQueuedAndDeletedWithCaution() async throws {
+        let home = try fixture()
+        let externalRoot = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: externalRoot, withIntermediateDirectories: false)
+        addTeardownBlock { try? FileManager.default.removeItem(at: externalRoot) }
+
+        let gitPackDir = home.appendingPathComponent("repo/.git/objects/pack")
+        try manager.createDirectory(at: gitPackDir, withIntermediateDirectories: true)
+        let gitPack = try write(home, "repo/.git/objects/pack/pack-abc.pack", "git-pack-bytes")
+        let outsideFile = externalRoot.appendingPathComponent("runtime.dmg")
+        try Data("external-runtime".utf8).write(to: outsideFile)
+
+        var stGit = stat()
+        XCTAssertEqual(lstat(gitPack.path, &stGit), 0)
+        var stOut = stat()
+        XCTAssertEqual(lstat(outsideFile.path, &stOut), 0)
+
+        let engine = RuleEngine(homeDirectory: home.path)
+        let gitItem = engine.classify(node: ScannedNode(
+            path: gitPack.path, displayName: gitPack.lastPathComponent,
+            allocatedBytes: Int64(stGit.st_blocks) * 512, logicalBytes: Int64(stGit.st_size),
+            isDirectory: false
+        ))
+        let outItem = engine.classify(node: ScannedNode(
+            path: outsideFile.path, displayName: outsideFile.lastPathComponent,
+            allocatedBytes: Int64(stOut.st_blocks) * 512, logicalBytes: Int64(stOut.st_size),
+            isDirectory: false
+        ))
+
+        let store = CleanupExecutor(fixtureHome: home.path)
+        let qGitRaw = await store.queue(gitItem)
+        let qOutRaw = await store.queue(outItem)
+        let qGit = try XCTUnwrap(qGitRaw)
+        let qOut = try XCTUnwrap(qOutRaw)
+        XCTAssertEqual(qGit.caution?.tags.contains("Protected (.git)"), true)
+        XCTAssertEqual(qGit.caution?.isOutsideHome, false)
+        XCTAssertEqual(qOut.caution?.isOutsideHome, true)
+        XCTAssertEqual(qOut.caution?.tags.contains("Outside ~/"), true)
+
+        let session = CleanupSession(store: store, category: .selected, queued: [qGit.id, qOut.id])
+        await session.load()
+        await session.review()
+        XCTAssertEqual(Set(session.ready.map(\.id)), Set([qGit.id, qOut.id]))
+        session.confirmDeletion()
+        await session.execute(.delete)
+        XCTAssertEqual(Set(session.succeeded.map(\.id)), Set([qGit.id, qOut.id]))
+        XCTAssertFalse(manager.fileExists(atPath: gitPack.path))
+        XCTAssertFalse(manager.fileExists(atPath: outsideFile.path))
+    }
+
+    func testDirectorySafetyGuardsExclusionsSymlinksMountedImagesTypeSwapAndPreflight() async throws {
+        let home = try fixture()
+
+        // 1. Excluded child blocks queuing the ancestor directory.
+        let projects = home.appendingPathComponent("Projects")
+        try manager.createDirectory(at: projects.appendingPathComponent("keep-me"), withIntermediateDirectories: true)
+        try write(home, "Projects/keep-me/secret.txt", "keep")
+        let projectsItem = RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+            path: "~/Projects", displayName: "Projects",
+            allocatedBytes: 4096, logicalBytes: 4096, isDirectory: true
+        ))
+        let excludedStore = CleanupExecutor(fixtureHome: home.path, exclusions: ["~/Projects/keep-me"])
+        let excludedQueued = await excludedStore.queue(projectsItem)
+        XCTAssertNil(excludedQueued)
+
+        // 2. Directory containing a symlink unlinks only the symlink, leaving external target untouched.
+        let externalTarget = try write(home, "external-target.txt", "preserve-me")
+        let symFolder = home.appendingPathComponent("WithSymlink")
+        try manager.createDirectory(at: symFolder, withIntermediateDirectories: false)
+        try manager.createSymbolicLink(at: symFolder.appendingPathComponent("link.txt"), withDestinationURL: externalTarget)
+        let symFolderItem = RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+            path: "~/WithSymlink", displayName: "WithSymlink",
+            allocatedBytes: 4096, logicalBytes: 4096, isDirectory: true
+        ))
+        let symStore = CleanupExecutor(fixtureHome: home.path)
+        let symQueuedRaw = await symStore.queue(symFolderItem)
+        let symQueued = try XCTUnwrap(symQueuedRaw)
+        let symSession = CleanupSession(store: symStore, category: .selected, queued: [symQueued.id])
+        await symSession.load()
+        await symSession.review()
+        symSession.confirmDeletion()
+        await symSession.execute(.delete)
+        XCTAssertEqual(symSession.succeeded.map(\.id), [symQueued.id])
+        XCTAssertFalse(manager.fileExists(atPath: symFolder.path))
+        XCTAssertEqual(try Data(contentsOf: externalTarget), Data("preserve-me".utf8))
+
+        // 3. Directory containing a mounted disk image is blocked during check.
+        let vmFolder = home.appendingPathComponent("MountedVMs")
+        try manager.createDirectory(at: vmFolder, withIntermediateDirectories: false)
+        let dmg = try write(home, "MountedVMs/Active.dmg", "mounted-dmg")
+        let vmFolderItem = RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+            path: "~/MountedVMs", displayName: "MountedVMs",
+            allocatedBytes: 4096, logicalBytes: 4096, isDirectory: true
+        ))
+        let mountStore = CleanupExecutor(fixtureHome: home.path)
+        await mountStore.setImageProbe { [dmg.path] }
+        let mountQueuedRaw = await mountStore.queue(vmFolderItem)
+        let mountQueued = try XCTUnwrap(mountQueuedRaw)
+        _ = await mountStore.discover()
+        let mountIssue = await mountStore.check(mountQueued.id)
+        XCTAssertEqual(mountIssue, "Eject the mounted image first.")
+
+        // 4. File-to-directory swap between scan and queue(_:) is rejected.
+        let swapped = home.appendingPathComponent("SwappedEntry")
+        try manager.createDirectory(at: swapped, withIntermediateDirectories: false)
+        let staleFileItem = RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+            path: "~/SwappedEntry", displayName: "SwappedEntry",
+            allocatedBytes: 4096, logicalBytes: 4096, isDirectory: false
+        ))
+        let swapStore = CleanupExecutor(fixtureHome: home.path)
+        let swapQueued = await swapStore.queue(staleFileItem)
+        XCTAssertNil(swapQueued)
+
+        // 5. Mid-tree read-only subdirectory fails preflight before unlinking any siblings.
+        let roParent = home.appendingPathComponent("PartialRO")
+        let roSub = roParent.appendingPathComponent("locked-sub")
+        try manager.createDirectory(at: roSub, withIntermediateDirectories: true)
+        let sibling = try write(home, "PartialRO/aaa-sibling.txt", "must-survive")
+        let nested = try write(home, "PartialRO/locked-sub/inside.txt", "locked")
+        try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: roSub.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: roSub.path) }
+
+        let roItem = RuleEngine(homeDirectory: home.path).classify(node: ScannedNode(
+            path: "~/PartialRO", displayName: "PartialRO",
+            allocatedBytes: 8192, logicalBytes: 8192, isDirectory: true
+        ))
+        let roStore = CleanupExecutor(fixtureHome: home.path)
+        let roQueuedRaw = await roStore.queue(roItem)
+        let roQueued = try XCTUnwrap(roQueuedRaw)
+        let roSession = CleanupSession(store: roStore, category: .selected, queued: [roQueued.id])
+        await roSession.load()
+        await roSession.review()
+        roSession.confirmDeletion()
+        await roSession.execute(.delete)
+        XCTAssertTrue(roSession.succeeded.isEmpty)
+        XCTAssertNotNil(roSession.issues[roQueued.id])
+        XCTAssertEqual(try Data(contentsOf: sibling), Data("must-survive".utf8))
+        XCTAssertEqual(try Data(contentsOf: nested), Data("locked".utf8))
+    }
 }
 #endif

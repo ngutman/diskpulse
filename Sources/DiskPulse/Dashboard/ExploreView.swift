@@ -45,12 +45,14 @@ struct ExploreView: View {
                                     LazyVStack(spacing: 2) {
                                         ForEach(groups) { group in
                                             let pick = group.item.flatMap { CleanupCategory.candidate($0) }
+                                            let caution = group.item.flatMap { pick == nil ? nil : CleanupCategory.caution($0) }
                                             let isQueued = pick.map { model.cleanupQueue[$0.path] != nil } ?? false
                                             let control: RowCleanupControl? = group.item.map { item in
                                                 RowCleanupControl(
                                                     eligible: pick != nil,
                                                     queued: isQueued,
                                                     busy: pick.map { model.addingToCleanup.contains($0.path) } ?? false,
+                                                    caution: caution,
                                                     lockReason: pick == nil ? CleanupCategory.protectionReason(item) : nil,
                                                     toggle: {
                                                         Task {
@@ -81,7 +83,7 @@ struct ExploreView: View {
                                             .contextMenu {
                                                 if let item = group.item {
                                                     if pick != nil {
-                                                        Button(isQueued ? "Remove from cleanup" : "Add to cleanup") {
+                                                        Button(isQueued ? "Remove from cleanup" : (caution != nil ? "Add to cleanup anyway" : "Add to cleanup")) {
                                                             Task {
                                                                 if let error = await model.toggleCleanup(item) {
                                                                     queueFeedback = error

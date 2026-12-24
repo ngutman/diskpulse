@@ -70,7 +70,8 @@ struct CleanupView: View {
     }
 
     private func count(_ files: [CleanupFile]) -> String {
-        "\(files.count) file\(files.count == 1 ? "" : "s")"
+        let noun = files.contains(where: \.isDirectory) ? "item" : "file"
+        return "\(files.count) \(noun)\(files.count == 1 ? "" : "s")"
     }
 
     private var picker: some View {
@@ -97,7 +98,7 @@ struct CleanupView: View {
                     }.buttonStyle(.plain)
                 }
                 Spacer()
-                guidance("Protected items", "System files, cloud placeholders, hard links, git worktrees and open files stay protected.")
+                guidance("Protected items", "Items outside ~/ or in protected locations show a caution warning before removal. Open files and mounted images are still checked.")
             }.padding(15).frame(width: 310)
             Divider()
             VStack(alignment: .leading, spacing: 12) {
@@ -123,13 +124,22 @@ struct CleanupView: View {
                                         }
                                         HStack(spacing: 6) {
                                             Text(file.name).fontWeight(.medium).lineLimit(2).truncationMode(.middle)
-                                            if file.category == .selected {
+                                            if let caution = file.caution {
+                                                ForEach(caution.tags.prefix(2), id: \.self) { tag in
+                                                    Text(tag).badge(t.warning).fixedSize()
+                                                }
+                                            } else if file.category == .selected {
                                                 Text("Review carefully").badge(t.warning).fixedSize()
                                             }
                                         }
                                         if file.category == .selected {
                                             Text(file.path).font(.system(size: 10.5, design: .monospaced))
                                                 .foregroundStyle(t.sub).lineLimit(2).truncationMode(.middle)
+                                        }
+                                        if let caution = file.caution {
+                                            Text(caution.message)
+                                                .font(.caption).foregroundStyle(t.warning)
+                                                .fixedSize(horizontal: false, vertical: true)
                                         }
                                         Text("Modified \(file.modified.formatted(date: .abbreviated, time: .omitted))")
                                             .font(.caption).foregroundStyle(t.sub)
@@ -156,9 +166,20 @@ struct CleanupView: View {
     }
 
     private func entry(_ file: CleanupFile, _ description: String) -> some View {
-        HStack {
+        HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 4) {
+                if let caution = file.caution {
+                    HStack(spacing: 5) {
+                        ForEach(caution.tags.prefix(3), id: \.self) { tag in
+                            Text(tag).badge(t.warning)
+                        }
+                    }
+                }
                 Text(file.path).font(.system(size: 12, design: .monospaced)).fixedSize(horizontal: false, vertical: true)
+                if let caution = file.caution, session.issues[file.id] == nil {
+                    Text(caution.message).font(.caption).foregroundStyle(t.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let path = session.trashPaths[file.id], path != "~/.Trash/" + file.name {
                     Text("Trash location · " + path).font(.caption).foregroundStyle(t.sub)
                 }
@@ -175,6 +196,14 @@ struct CleanupView: View {
             case .review:
                 if session.ready.isEmpty { Text("No files passed the check.").font(.headline) }
                 else {
+                    let cautionedCount = session.ready.filter { $0.caution != nil }.count
+                    if cautionedCount > 0 {
+                        guidance(
+                            "\(cautionedCount) selected \(cautionedCount == 1 ? "item is" : "items are") protected or outside ~/",
+                            "Deleting app-managed, system, folder, or Git internal items can break apps or repositories. Items outside ~/ or owned by root may be blocked by macOS permissions.",
+                            warning: true
+                        )
+                    }
                     guidance("Delete permanently", "Skip Trash and remove these files now. This can’t be undone. You’ll confirm the exact files next.")
                     if let issue = session.trashIssue {
                         guidance("Move to Trash unavailable", issue, warning: true)
