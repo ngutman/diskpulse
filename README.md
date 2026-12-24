@@ -155,10 +155,19 @@ Try the workflow with synthetic data using `--demo`. Demo cleanup never touches 
 
 ## Quick Start
 
-### Download Prebuilt App (macOS 14.0+ · Universal)
-1. Download `DiskPulse-0.2.0-universal.dmg` (or `.zip`) from the **[Latest GitHub Release](https://github.com/ngutman/diskpulse/releases/latest)**.
-2. Drag **DiskPulse.app** to **Applications** and open it — DiskPulse appears quietly in your menu bar (signed &amp; Apple notarized).
-3. *(Optional)* Verify checksums with `shasum -a 256 -c SHA256SUMS.txt`.
+### Install (macOS 15.0+ · Apple Silicon)
+
+With Homebrew:
+
+```bash
+brew install --cask ngutman/tap/diskpulse
+```
+
+Or download the signed and notarized `arm64` DMG from the [latest GitHub release](https://github.com/ngutman/diskpulse/releases/latest).
+To verify the download, compare `shasum -a 256 DiskPulse-*-arm64.dmg` with the matching entry in `SHA256SUMS.txt`.
+Open the DMG and drag **DiskPulse.app** to **Applications**.
+
+Launch **DiskPulse** from Applications to see it in your menu bar.
 
 ### Build from Source
 
