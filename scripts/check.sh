@@ -157,42 +157,66 @@ rg_must_be_empty "Sources/DiskPulseCore must stay UI-free (no SwiftUI/AppKit imp
 # ---------------------------------------------------------------------------
 # Gate 4: Full Swift build & test suite
 # ---------------------------------------------------------------------------
-step "4/6 Full test suite (swift test)"
-swift test
+step "4/6 Full test suite (swift test --parallel)"
+swift test --parallel
 
 # ---------------------------------------------------------------------------
-# Gate 5: Thread Sanitizer (concurrency & settings races)
+# Gate 5 & 6: Thread Sanitizer + Release bundle/screenshot smoke
+# In --release mode, Gate 5 (.build/tsan-check) and Gate 6 (.build/ release)
+# use disjoint scratch/build trees and run concurrently.
 # ---------------------------------------------------------------------------
-if [[ "$MODE" == "default" || "$MODE" == "release" ]]; then
-  step "5/6 Thread Sanitizer (CoreRegressionTests + SettingsFuzzTests + Cleanup)"
-  TSAN_SCRATCH="$ROOT_DIR/.build/tsan-check"
-  swift test --sanitize=thread --scratch-path "$TSAN_SCRATCH" --filter \
+run_tsan_gate() {
+  local tsan_scratch="$ROOT_DIR/.build/tsan-check"
+  swift test --sanitize=thread --parallel --scratch-path "$tsan_scratch" --filter \
     'CoreRegressionTests|Cleanup|SettingsFuzzTests/testRapidSettingsToggleOrderingRaceFuzz|SettingsFuzzTests/testBombadilStatefulSettingsAndCoordinatorFuzz'
-else
-  echo ""
-  echo "==> [gate] 5/6 Thread Sanitizer skipped (--fast / --pre-commit)"
-fi
+}
 
-# ---------------------------------------------------------------------------
-# Gate 6: Release bundle, codesign & headless 2x screenshot smoke
-# ---------------------------------------------------------------------------
-if [[ "$MODE" == "release" ]]; then
-  step "6/6 Release bundle, codesign & headless screenshot smoke"
+run_release_gate() {
   ./scripts/bundle-app.sh release
   codesign --verify --deep --strict ./dist/DiskPulse.app
 
-  SHOT_DIR="$(mktemp -d)"
-  trap 'rm -rf "$SHOT_DIR"' EXIT
-  ./dist/DiskPulse.app/Contents/MacOS/DiskPulse --render-screenshots "$SHOT_DIR"
-  SHOT_COUNT="$(find "$SHOT_DIR" -maxdepth 1 -name '*.png' | wc -l | tr -d ' ')"
+  local shot_dir
+  shot_dir="$(mktemp -d)"
+  trap 'rm -rf "$shot_dir"' RETURN
+  ./dist/DiskPulse.app/Contents/MacOS/DiskPulse --render-screenshots "$shot_dir"
+  local shot_count
+  shot_count="$(find "$shot_dir" -maxdepth 1 -name '*.png' | wc -l | tr -d ' ')"
   for shot in 09-cleanup-dark 10-cleanup-light 11-cleanup-confirmation 12-explore-cleanup; do
-    [[ -s "$SHOT_DIR/$shot.png" ]] || fail "Missing $shot.png"
+    [[ -s "$shot_dir/$shot.png" ]] || fail "Missing $shot.png"
   done
-  if (( SHOT_COUNT < 12 )); then
-    fail "Expected at least 12 rendered screenshots, got $SHOT_COUNT."
+  if (( shot_count < 12 )); then
+    fail "Expected at least 12 rendered screenshots, got $shot_count."
   fi
-  echo "    Verified $SHOT_COUNT rendered 2x screenshots."
+  echo "    Verified $shot_count rendered 2x screenshots."
+}
+
+if [[ "$MODE" == "release" ]]; then
+  step "5/6 + 6/6 Thread Sanitizer & Release bundle/screenshot smoke (parallel)"
+  TSAN_LOG="$(mktemp)"
+  REL_LOG="$(mktemp)"
+  trap 'rm -f "$TSAN_LOG" "$REL_LOG"' EXIT
+  run_tsan_gate >"$TSAN_LOG" 2>&1 &
+  TSAN_PID=$!
+  run_release_gate >"$REL_LOG" 2>&1 &
+  REL_PID=$!
+  TSAN_RC=0
+  REL_RC=0
+  wait "$TSAN_PID" || TSAN_RC=$?
+  wait "$REL_PID" || REL_RC=$?
+  echo "--- [gate 5/6] Thread Sanitizer ---"
+  cat "$TSAN_LOG"
+  echo "--- [gate 6/6] Release bundle & screenshots ---"
+  cat "$REL_LOG"
+  (( TSAN_RC == 0 )) || fail "Thread Sanitizer gate failed (exit $TSAN_RC)."
+  (( REL_RC == 0 )) || fail "Release bundle gate failed (exit $REL_RC)."
+elif [[ "$MODE" == "default" ]]; then
+  step "5/6 Thread Sanitizer (CoreRegressionTests + SettingsFuzzTests + Cleanup)"
+  run_tsan_gate
+  echo ""
+  echo "==> [gate] 6/6 Release bundle smoke skipped (pass --release for full bundle verification)"
 else
+  echo ""
+  echo "==> [gate] 5/6 Thread Sanitizer skipped (--fast / --pre-commit)"
   echo ""
   echo "==> [gate] 6/6 Release bundle smoke skipped (pass --release for full bundle verification)"
 fi

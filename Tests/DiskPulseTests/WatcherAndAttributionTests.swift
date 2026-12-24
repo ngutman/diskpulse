@@ -40,7 +40,7 @@ final class WatcherAndAttributionTests: XCTestCase {
         let resolved = try XCTUnwrap(realpath(root.path, nil))
         defer { free(resolved) }
         let expected = String(cString: resolved)
-        let watcher = FSEventsWatcher()
+        let watcher = FSEventsWatcher(debounceSeconds: 0.1, streamLatency: 0.1)
         let received = expectation(description: "FSEvents batch for the monitored directory")
         try watcher.start(paths: [root.path]) { event in
             guard event.affectedRoots.contains(expected) else { return }

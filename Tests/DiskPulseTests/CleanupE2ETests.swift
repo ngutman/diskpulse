@@ -1155,5 +1155,26 @@ import os
         XCTAssertEqual(try Data(contentsOf: sibling), Data("must-survive".utf8))
         XCTAssertEqual(try Data(contentsOf: nested), Data("locked".utf8))
     }
+
+    func testRealIdleCheckDetectsOpenHandleViaSystemWideScan() async throws {
+        let home = try fixture()
+        let file = try write(home, "Downloads/Open.dmg", "payload")
+        let store = CleanupExecutor(fixtureHome: home.path)
+        await store.useRealIdleCheck()
+        let session = CleanupSession(store: store)
+        await session.load()
+        let id = try XCTUnwrap(session.inventory.files.first?.id)
+        session.toggle(id)
+
+        let handle = try FileHandle(forReadingFrom: file)
+        await session.review()
+        XCTAssertTrue(session.ready.isEmpty)
+        XCTAssertEqual(session.issues[id], "File in use or activity could not be checked.")
+        try handle.close()
+
+        session.back()
+        await session.review()
+        XCTAssertEqual(session.ready.map(\.id), [id])
+    }
 }
 #endif

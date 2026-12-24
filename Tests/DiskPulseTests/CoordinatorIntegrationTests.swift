@@ -165,7 +165,12 @@ final class CoordinatorIntegrationTests: XCTestCase {
         let file = root.appendingPathComponent("watched.bin")
         try Data(repeating: 1, count: 4096).write(to: file)
         let db = try StorageDatabase(path: ":memory:")
-        let coordinator = DiskPulseCoordinator(volumeCollector: TestVolume(), database: db, scanRoots: [root.path])
+        let coordinator = DiskPulseCoordinator(
+            volumeCollector: TestVolume(),
+            watcher: FSEventsWatcher(debounceSeconds: 0.1, streamLatency: 0.1),
+            database: db,
+            scanRoots: [root.path]
+        )
         let stream = await coordinator.states()
         await coordinator.start()
         let initial = try await waitForState(coordinator) { $0.coverage.lastReconciledAt != nil }
