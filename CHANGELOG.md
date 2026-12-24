@@ -2,6 +2,18 @@
 
 All notable changes to DiskPulse are documented in this file.
 
+## [0.4.2] — 2026-12-24
+
+### Added
+- Zoom and pan the Trends chart to inspect individual readings while keeping the selected time period (#16).
+
+### Changed
+- Updated the storage engine to Blood 0.0.22. In paired benchmarks, rule classification and change calculations ran faster, with matching results across all six tested engine operations (#17).
+
+### Fixed
+- Prevented parallel tests from overwriting each other’s settings and added checks for outdated engine builds (#17).
+- Fixed Homebrew release verification by trusting the DiskPulse tap before auditing the cask.
+
 ## [0.4.1] — 2026-12-24
 
 ### Added
