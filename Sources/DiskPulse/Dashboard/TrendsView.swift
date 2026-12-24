@@ -5,6 +5,7 @@ struct TrendsView: View {
     let model: AppViewModel
     @Environment(\.tahoe) private var t
     @State private var range = HistoryRange.day
+    @State private var visibleRange: ClosedRange<Date>?
 
     private enum HistoryRange: String, CaseIterable {
         case today = "Today", day = "24h", week = "7d", month = "30d"
@@ -35,6 +36,7 @@ struct TrendsView: View {
         let points = model.source.trendPoints.filter { $0.timestamp >= start }
         let annotations = model.source.trendAnnotations.filter { $0.timestamp >= start }
         let history = TrendHistory(samples: points, notes: annotations)
+        let viewport = history.fullDomain.map { TrendViewport(full: $0, visible: visibleRange) }
         ScrollView {
             VStack(spacing: 11) {
                 VStack(spacing: 9) {
@@ -45,12 +47,15 @@ struct TrendsView: View {
                                 .help("Net change from the opening baseline to the latest reading in this chart")
                         }
                         Spacer()
+                        if let viewport, viewport.isZoomable {
+                            zoomControls(viewport)
+                        }
                         Choices(options: HistoryRange.allCases, selection: $range) { $0.rawValue }
                     }
                     if history.readings.isEmpty {
                         Text("Waiting for storage samples").foregroundStyle(t.sub).frame(height: 130)
                     } else {
-                        HistoryChart(history: history, showDays: range == .week || range == .month)
+                        HistoryChart(history: history, visibleRange: $visibleRange, periodLabel: range.rawValue)
                             .id(range)
                     }
                 }.padding(.horizontal, 14).padding(.vertical, 10).panel(t.surface, border: t.line)
@@ -58,6 +63,64 @@ struct TrendsView: View {
                 volumes
             }.padding(.horizontal, 18).padding(.vertical, 13)
         }
+        .onChange(of: range) {
+            visibleRange = nil
+        }
+    }
+
+    private func zoomControls(_ viewport: TrendViewport) -> some View {
+        HStack(spacing: 6) {
+            if viewport.isZoomed {
+                Button {
+                    visibleRange = nil
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(HistoryChart.rangeLabel(for: viewport.visible))
+                        Text("·").opacity(0.6)
+                        Text("Reset")
+                    }
+                    .font(.system(size: 11, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(t.accent)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .panel(t.selected, border: t.accent.opacity(0.28), radius: 6)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("0", modifiers: .command)
+                .help("Reset zoom to full \(range.rawValue) period (⌘0)")
+            }
+            HStack(spacing: 2) {
+                zoomButton("minus", label: "Zoom out", help: "Zoom out (⌘−)", key: "-", disabled: !viewport.isZoomed) {
+                    visibleRange = viewport.zoomed(by: 2.0, anchor: viewport.midpoint).persistedRange
+                }
+                zoomButton("plus", label: "Zoom in", help: "Zoom in (⌘+)", key: "+", disabled: !viewport.canZoomIn) {
+                    visibleRange = viewport.zoomed(by: 0.5, anchor: viewport.midpoint).persistedRange
+                }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(t.ink)
+            .padding(2)
+            .panel(t.track, border: t.line, radius: 7)
+        }
+    }
+
+    private func zoomButton(
+        _ symbol: String,
+        label: String,
+        help: String,
+        key: KeyEquivalent,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 10.5, weight: .semibold))
+                .frame(width: 22, height: 20)
+                .contentShape(Rectangle())
+        }
+        .disabled(disabled)
+        .keyboardShortcut(key, modifiers: .command)
+        .accessibilityLabel(label)
+        .help(help)
     }
 
     private var metrics: some View {

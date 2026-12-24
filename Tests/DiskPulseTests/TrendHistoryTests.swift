@@ -233,4 +233,91 @@ final class TrendHistoryTests: XCTestCase {
         XCTAssertEqual(history.events.count, 1)
         XCTAssertEqual(history.events.first?.after, 100 * gb)
     }
+
+    func testViewportZoomAnchorsAtCursorAndRespectsBounds() {
+        let full = start...start.addingTimeInterval(TimeWindow.h24.durationSeconds)
+        let base = TrendViewport(full: full)
+        XCTAssertFalse(base.isZoomed)
+        XCTAssertNil(base.persistedRange)
+
+        // Zoom 4x anchored at 25% into the 24h window.
+        let anchor = start.addingTimeInterval(6 * 3600)
+        let zoomed = base.zoomed(by: 0.25, anchor: anchor)
+        XCTAssertTrue(zoomed.isZoomed)
+        XCTAssertEqual(zoomed.visibleSpan, 6 * 3600, accuracy: 0.1)
+        let anchorFraction = anchor.timeIntervalSince(zoomed.visible.lowerBound) / zoomed.visibleSpan
+        XCTAssertEqual(anchorFraction, 0.25, accuracy: 0.001)
+
+        // Zooming past minimumSpan clamps to 5 minutes.
+        let maxZoom = zoomed.zoomed(by: 0.0001, anchor: anchor)
+        XCTAssertEqual(maxZoom.visibleSpan, TrendViewport.minimumSpan, accuracy: 0.1)
+        XCTAssertFalse(maxZoom.canZoomIn)
+
+        // Zooming back out past fullSpan snaps cleanly to unzoomed.
+        let unzoomed = zoomed.zoomed(by: 10.0, anchor: anchor)
+        XCTAssertFalse(unzoomed.isZoomed)
+        XCTAssertNil(unzoomed.persistedRange)
+    }
+
+    func testViewportPanBrushRevealAndLivePollStability() {
+        let full = start...start.addingTimeInterval(TimeWindow.h24.durationSeconds)
+        let base = TrendViewport(full: full)
+
+        // Brush-select a 1-hour slice.
+        let t1 = start.addingTimeInterval(10 * 3600)
+        let t2 = start.addingTimeInterval(11 * 3600)
+        let brushed = base.selecting(t1...t2)
+        XCTAssertEqual(brushed.visible, t1...t2)
+
+        // Sub-minimum brush (1 min) expands symmetrically to minimumSpan (5 min).
+        let tiny = base.selecting(t1...t1.addingTimeInterval(60))
+        XCTAssertEqual(tiny.visibleSpan, TrendViewport.minimumSpan, accuracy: 0.1)
+
+        // Panning past the left edge clamps to full.lowerBound while keeping the 1h span.
+        let pannedLeft = brushed.panned(by: -20 * 3600)
+        XCTAssertEqual(pannedLeft.visible.lowerBound, full.lowerBound)
+        XCTAssertEqual(pannedLeft.visibleSpan, 3600, accuracy: 0.1)
+
+        // Revealing an off-screen event centers it while preserving the 1h span.
+        let targetEvent = start.addingTimeInterval(18 * 3600)
+        let revealed = pannedLeft.revealing(targetEvent)
+        XCTAssertEqual(revealed.visibleSpan, 3600, accuracy: 0.1)
+        XCTAssertTrue(revealed.visible.contains(targetEvent))
+        XCTAssertEqual(targetEvent.timeIntervalSince(revealed.visible.lowerBound), 1800, accuracy: 0.1)
+
+        // Live poll extends `full` at the right edge; zoomed viewport stays anchored on the inspected slice.
+        let extendedFull = start...start.addingTimeInterval(TimeWindow.h24.durationSeconds + 300)
+        let afterLivePoll = TrendViewport(full: extendedFull, visible: revealed.persistedRange)
+        XCTAssertEqual(afterLivePoll.visible, revealed.visible)
+    }
+
+    func testHistorySliceRestoresFullPollResolutionWithoutBridgingGaps() throws {
+        // 1,200 polls at 30s cadence over 10 hours (exceeds the 180-point full-period cap).
+        let denseSamples: [TrendPoint] = (0..<1200).map { i in
+            let used: Int64 = 100 + Int64(i % 7)
+            return point(Double(i) * 30, used)
+        }
+        let earlyNote = note(1500, 5, 105)
+        let insideNote = note(10_800, 6, 106) // at t = 3h
+        let history = TrendHistory(samples: denseSamples, notes: [earlyNote, insideNote])
+        XCTAssertLessThanOrEqual(history.readings.count, 185)
+
+        // Slice a 30-minute window (t = 10_200...12_000 -> 61 raw polls).
+        let low = start.addingTimeInterval(10_200)
+        let high = start.addingTimeInterval(12_000)
+        let slice = history.slice(for: low...high)
+
+        // Dynamic re-sampling recovers all ~61 polls inside the 30-minute window.
+        XCTAssertGreaterThanOrEqual(slice.readings.count, 60)
+        XCTAssertTrue(slice.readings.allSatisfy { $0.id >= low && $0.id <= high })
+        XCTAssertEqual(slice.events.map(\.id), [insideNote.id])
+        // Full-period events remain untouched.
+        XCTAssertEqual(history.events.count, 2)
+
+        // Verify slicing across a sleep gap never connects segments and clamps the gap range.
+        let gapped = TrendHistory(samples: [point(0, 100), point(7200, 120)], notes: [])
+        let gapSlice = gapped.slice(for: start.addingTimeInterval(600)...start.addingTimeInterval(6600))
+        XCTAssertTrue(gapSlice.readings.isEmpty)
+        XCTAssertEqual(gapSlice.gaps, [start.addingTimeInterval(600)..<start.addingTimeInterval(6600)])
+    }
 }
