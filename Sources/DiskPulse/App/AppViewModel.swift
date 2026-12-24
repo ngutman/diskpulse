@@ -91,16 +91,16 @@ enum ScanPacing: String, CaseIterable {
     var hasSnapshot: Bool { source.snapshot.capacityCeilingBytes > 0 }
 
     var appearance: Appearance {
-        didSet { UserDefaults.standard.set(appearance.rawValue, forKey: Self.appearanceKey) }
+        didSet { defaults.set(appearance.rawValue, forKey: Self.appearanceKey) }
     }
     var showInDock: Bool {
         didSet {
-            UserDefaults.standard.set(showInDock, forKey: Self.showInDockKey)
+            defaults.set(showInDock, forKey: Self.showInDockKey)
             applyDockPolicy()
         }
     }
     var openDashboardOnLaunch: Bool {
-        didSet { UserDefaults.standard.set(openDashboardOnLaunch, forKey: Self.openDashboardOnLaunchKey) }
+        didSet { defaults.set(openDashboardOnLaunch, forKey: Self.openDashboardOnLaunchKey) }
     }
     var defaultWindow: TimeWindow {
         didSet {
@@ -108,15 +108,15 @@ enum ScanPacing: String, CaseIterable {
                 defaultWindow = .h2
                 return
             }
-            UserDefaults.standard.set(defaultWindow.rawValue, forKey: Self.defaultWindowKey)
+            defaults.set(defaultWindow.rawValue, forKey: Self.defaultWindowKey)
             window = defaultWindow
         }
     }
     var menuBarReadout: MenuBarReadout {
-        didSet { UserDefaults.standard.set(menuBarReadout.rawValue, forKey: Self.menuBarReadoutKey) }
+        didSet { defaults.set(menuBarReadout.rawValue, forKey: Self.menuBarReadoutKey) }
     }
     var menuBarIncludePurgeable: Bool {
-        didSet { UserDefaults.standard.set(menuBarIncludePurgeable, forKey: Self.menuBarIncludePurgeableKey) }
+        didSet { defaults.set(menuBarIncludePurgeable, forKey: Self.menuBarIncludePurgeableKey) }
     }
     var menuBarSurgeThresholdGB: Double {
         didSet {
@@ -125,12 +125,12 @@ enum ScanPacing: String, CaseIterable {
                 menuBarSurgeThresholdGB = clean
                 return
             }
-            UserDefaults.standard.set(clean, forKey: Self.menuBarSurgeThresholdKey)
+            defaults.set(clean, forKey: Self.menuBarSurgeThresholdKey)
         }
     }
     var scanPacing: ScanPacing {
         didSet {
-            UserDefaults.standard.set(scanPacing.rawValue, forKey: Self.scanPacingKey)
+            defaults.set(scanPacing.rawValue, forKey: Self.scanPacingKey)
             syncMonitoringSettings()
         }
     }
@@ -142,18 +142,18 @@ enum ScanPacing: String, CaseIterable {
                 cleanup?.updateExclusions(clean)
                 draft?.updateExclusions(clean)
             }
-            UserDefaults.standard.set(clean, forKey: Self.excludedPathsKey)
+            defaults.set(clean, forKey: Self.excludedPathsKey)
             syncMonitoringSettings()
         }
     }
     var enableGitInspection: Bool {
         didSet {
-            UserDefaults.standard.set(enableGitInspection, forKey: Self.gitInspectionKey)
+            defaults.set(enableGitInspection, forKey: Self.gitInspectionKey)
             syncMonitoringSettings()
         }
     }
     var redactExportsByDefault: Bool {
-        didSet { UserDefaults.standard.set(redactExportsByDefault, forKey: Self.redactExportsKey) }
+        didSet { defaults.set(redactExportsByDefault, forKey: Self.redactExportsKey) }
     }
     var dimension: ExploreDimension = .purpose
     var mode: ExploreVisualMode = .list
@@ -258,7 +258,7 @@ enum ScanPacing: String, CaseIterable {
     var diagnosticsEnabled: Bool {
         didSet {
             guard diagnosticsEnabled != oldValue else { return }
-            UserDefaults.standard.set(diagnosticsEnabled, forKey: Self.diagnosticsEnabledKey)
+            defaults.set(diagnosticsEnabled, forKey: Self.diagnosticsEnabledKey)
             if !diagnosticsEnabled {
                 showingDiagnostics = false
                 syncDiagnosticsLogging(false)
@@ -285,13 +285,16 @@ enum ScanPacing: String, CaseIterable {
     static let gitInspectionKey = "diskpulse.monitoring.gitInspection"
     static let redactExportsKey = "diskpulse.privacy.redactExports"
 
+    private let defaults: UserDefaults
+
     init(source: any DiskPulseDataSource, diagnosticsEnabled: Bool? = nil,
+         defaults: UserDefaults = .standard,
          cleanupStore: (() -> any CleanupStore)? = nil) {
         self.source = source
         if let cleanupStore { makeCleanupStore = cleanupStore }
         else if source is LiveDataSource { makeCleanupStore = { CleanupExecutor(excludedPaths: []) } }
         else { makeCleanupStore = { CleanupDemo() } }
-        let defaults = UserDefaults.standard
+        self.defaults = defaults
         let verboseFlag = CommandLine.arguments.contains("--verbose-diagnostics")
         self.appearance = Appearance(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
         self.showInDock = defaults.bool(forKey: Self.showInDockKey)
