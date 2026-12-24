@@ -291,6 +291,22 @@ final class TrendHistoryTests: XCTestCase {
         XCTAssertEqual(afterLivePoll.visible, revealed.visible)
     }
 
+    func testZoomEdgesFollowCompactedReadingsOutsideTheVisibleRange() {
+        let history = TrendHistory(samples: [point(0, 100), point(1200, 100)],
+                                   notes: [note(300, 12, 112), note(900, -12, 100)])
+        let slice = history.slice(for: start.addingTimeInterval(450)...start.addingTimeInterval(750))
+        XCTAssertEqual(slice.readings.map(\.bytes), [109 * gb, 103 * gb])
+        XCTAssertTrue(slice.events.isEmpty)
+    }
+
+    func testZoomEdgesUseAdjacentPollsBeforeDownsampling() {
+        let samples = (0...1000).map { point(Double($0), Int64(100 + $0 % 5)) }
+        let history = TrendHistory(samples: samples, notes: [])
+        let slice = history.slice(for: start.addingTimeInterval(1)...start.addingTimeInterval(998))
+        XCTAssertEqual(slice.readings.first?.bytes, 101 * gb)
+        XCTAssertEqual(slice.readings.last?.bytes, 103 * gb)
+    }
+
     func testHistorySliceRestoresFullPollResolutionWithoutBridgingGaps() throws {
         // 1,200 polls at 30s cadence over 10 hours (exceeds the 180-point full-period cap).
         let denseSamples: [TrendPoint] = (0..<1200).map { i in

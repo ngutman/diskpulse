@@ -5,6 +5,7 @@ import SwiftUI
 
 struct HistoryChart: View {
     let history: TrendHistory
+    let viewport: TrendViewport
     @Binding var visibleRange: ClosedRange<Date>?
     let periodLabel: String
     @Environment(\.tahoe) private var t
@@ -20,16 +21,6 @@ struct HistoryChart: View {
     @State private var hoveredID: String?
     @State private var drag: DragState?
     @State private var pinchOrigin: TrendViewport?
-
-    private var viewport: TrendViewport? {
-        history.fullDomain.map { TrendViewport(full: $0, visible: visibleRange) }
-    }
-    private var slice: TrendHistory.Slice {
-        guard let viewport, viewport.isZoomed else {
-            return TrendHistory.Slice(readings: history.readings, events: history.events, gaps: history.gaps)
-        }
-        return history.slice(for: viewport.visible)
-    }
 
     private var events: [TrendEvent] { history.events }
     private var index: Int? {
@@ -47,8 +38,7 @@ struct HistoryChart: View {
     }
 
     var body: some View {
-        let activeViewport = viewport
-        let activeSlice = slice
+        let slice = history.slice(for: viewport.visible)
         VStack(spacing: 9) {
             HStack(spacing: 14) {
                 key("Increase", t.growth)
@@ -57,19 +47,19 @@ struct HistoryChart: View {
                     .help("Usage returned within 20% of the original move in five minutes.")
                 Text("≥ 2 GB in 5 min").foregroundStyle(t.muted)
                 Spacer()
-                readout(viewport: activeViewport)
+                readout
             }
             .font(.system(size: 11.5)).foregroundStyle(t.sub)
-            chart(viewport: activeViewport, slice: activeSlice).frame(height: 144)
-            if let activeViewport, activeViewport.isZoomed {
-                overviewScrubBar(viewport: activeViewport)
+            chart(slice: slice).frame(height: 144)
+            if viewport.isZoomed {
+                overviewScrubBar
             }
             if let index, let event = selected {
                 t.line.frame(height: 1)
                 HStack(spacing: 12) {
                     detail(event)
                     Spacer(minLength: 0)
-                    controls(index, viewport: activeViewport)
+                    controls(index)
                 }
             } else {
                 Text("No changes of 2 GB or more within five minutes")
@@ -85,7 +75,7 @@ struct HistoryChart: View {
         }
     }
 
-    @ViewBuilder private func readout(viewport: TrendViewport?) -> some View {
+    @ViewBuilder private var readout: some View {
         if let brushRange = drag?.brush {
             let span = brushRange.upperBound.timeIntervalSince(brushRange.lowerBound)
             Text("Zoom to \(Self.rangeLabel(for: brushRange)) (\(Self.durationLabel(span)))")
@@ -97,17 +87,17 @@ struct HistoryChart: View {
         } else if let hover, let point = history.reading(at: hover) {
             let free = point.freeBytes.map { "  ·  \(ByteFormatting.decimalString($0)) free" } ?? ""
             Text("\(point.timestamp.formatted(date: .abbreviated, time: .standard))  ·  \(ByteFormatting.decimalString(point.usedBytes)) used\(free)")
-        } else if let viewport, viewport.isZoomed {
+        } else if viewport.isZoomed {
             Text("Drag to pan · Pinch or ⌥-scroll to zoom · Double-click to reset")
-        } else if let viewport, viewport.isZoomable {
+        } else if viewport.isZoomable {
             Text(events.isEmpty ? "Drag to zoom · Pinch or ⌥-scroll" : "Drag to zoom · Hover to inspect · Click to pin")
         } else {
             Text(events.isEmpty ? "Hover to inspect usage" : "Hover over a point for details · Click to pin")
         }
     }
 
-    private func chart(viewport: TrendViewport?, slice: TrendHistory.Slice) -> some View {
-        let isZoomed = viewport?.isZoomed ?? false
+    private func chart(slice: TrendHistory.Slice) -> some View {
+        let isZoomed = viewport.isZoomed
         let ySource = slice.readings.isEmpty ? history.readings : slice.readings
         let values = ySource.map(\.gb)
         let minVal = values.min() ?? 0
@@ -118,7 +108,7 @@ struct HistoryChart: View {
         let high = maxVal + yPad
         let useDecimalY = isZoomed && (high - low) < 12
         let highlighted = hovered ?? selected
-        let xSpan = viewport?.visibleSpan ?? 86_400
+        let xSpan = viewport.visibleSpan
 
         return Chart {
             ForEach(slice.readings) { point in
@@ -130,7 +120,7 @@ struct HistoryChart: View {
                     .foregroundStyle(t.accent).lineStyle(StrokeStyle(lineWidth: 2))
             }
             if let date = hovered?.timestamp ?? hover ?? selected?.timestamp,
-               viewport.map({ $0.visible.contains(date) }) ?? true {
+               viewport.visible.contains(date) {
                 RuleMark(x: .value("Inspection", date))
                     .foregroundStyle(t.sub.opacity(0.55)).lineStyle(StrokeStyle(dash: [3, 3]))
             }
@@ -149,13 +139,13 @@ struct HistoryChart: View {
             }
             if let latest = history.readings.last,
                slice.events.last?.timestamp != latest.id,
-               viewport.map({ $0.visible.contains(latest.id) }) ?? true {
+               viewport.visible.contains(latest.id) {
                 PointMark(x: .value("Time", latest.id), y: .value("Used", latest.gb))
                     .foregroundStyle(t.accent).symbolSize(32)
             }
         }
         .chartYScale(domain: low...high)
-        .modifier(ChartXDomainModifier(domain: isZoomed ? viewport?.visible : nil))
+        .modifier(ChartXDomainModifier(domain: viewport.persistedRange))
         .chartYAxis {
             AxisMarks(values: .automatic(desiredCount: 4)) { value in
                 AxisGridLine(stroke: StrokeStyle(dash: [3, 3])).foregroundStyle(t.line)
@@ -181,7 +171,7 @@ struct HistoryChart: View {
             GeometryReader { geometry in
                 if let anchor = proxy.plotFrame {
                     let plot = geometry[anchor]
-                    inspection(proxy, plot: plot, viewport: viewport, slice: slice)
+                    inspection(proxy, plot: plot, slice: slice)
                 }
             }
         }
@@ -196,13 +186,12 @@ struct HistoryChart: View {
     @ViewBuilder private func inspection(
         _ proxy: ChartProxy,
         plot: CGRect,
-        viewport: TrendViewport?,
         slice: TrendHistory.Slice
     ) -> some View {
         let targets = slice.events.compactMap { event in
             position(event, proxy: proxy, plot: plot).map { (event.id, $0) }
         }
-        let canZoom = viewport?.isZoomable ?? false
+        let canZoom = viewport.isZoomable
 
         Rectangle().fill(.clear).contentShape(Rectangle())
             .onContinuousHover { phase in
@@ -216,7 +205,7 @@ struct HistoryChart: View {
             }
             .simultaneousGesture(
                 TapGesture(count: 2).onEnded {
-                    if viewport?.isZoomed == true {
+                    if viewport.isZoomed {
                         visibleRange = nil
                         drag = nil
                     }
@@ -227,7 +216,7 @@ struct HistoryChart: View {
                     .onChanged { value in
                         guard plot.width > 0 else { return }
                         if drag == nil {
-                            guard let viewport, plot.contains(value.startLocation) else { return }
+                            guard plot.contains(value.startLocation) else { return }
                             drag = DragState(origin: viewport, startX: value.startLocation.x)
                         }
                         guard var state = drag else { return }
@@ -279,16 +268,16 @@ struct HistoryChart: View {
             )
             .background(
                 ChartScrollMonitor(
-                    isZoomed: viewport?.isZoomed ?? false,
+                    isZoomed: viewport.isZoomed,
                     canZoom: canZoom,
                     onZoom: { factor, fractionX in
-                        guard let viewport, plot.width > 0 else { return }
+                        guard plot.width > 0 else { return }
                         let clampedFrac = min(max(fractionX, 0), 1)
                         let anchor = viewport.visible.lowerBound.addingTimeInterval(viewport.visibleSpan * clampedFrac)
                         visibleRange = viewport.zoomed(by: factor, anchor: anchor).persistedRange
                     },
                     onPan: { deltaX in
-                        guard let viewport, viewport.isZoomed, plot.width > 0 else { return }
+                        guard viewport.isZoomed, plot.width > 0 else { return }
                         let deltaSeconds = -Double(deltaX / plot.width) * viewport.visibleSpan
                         visibleRange = viewport.panned(by: deltaSeconds).persistedRange
                     }
@@ -329,7 +318,7 @@ struct HistoryChart: View {
         }
     }
 
-    private func overviewScrubBar(viewport: TrendViewport) -> some View {
+    private var overviewScrubBar: some View {
         let factorText = String(format: "%.0f×", max(1, viewport.zoomFactor.rounded()))
         return HStack(spacing: 8) {
             Text(factorText)
@@ -339,7 +328,7 @@ struct HistoryChart: View {
             GeometryReader { geo in
                 let width = max(1, geo.size.width)
                 let height = geo.size.height
-                let fullSpan = max(1, viewport.fullSpan)
+                let fullSpan = viewport.fullSpan
                 let startFrac = viewport.visible.lowerBound.timeIntervalSince(viewport.full.lowerBound) / fullSpan
                 let spanFrac = viewport.visibleSpan / fullSpan
                 let thumbWidth = max(16, CGFloat(spanFrac) * width)
@@ -514,21 +503,21 @@ struct HistoryChart: View {
         }
     }
 
-    private func selectEvent(_ event: TrendEvent, viewport: TrendViewport?) {
+    private func selectEvent(_ event: TrendEvent) {
         selectedID = event.id
-        if let viewport, viewport.isZoomed {
+        if viewport.isZoomed {
             visibleRange = viewport.revealing(event.timestamp).persistedRange
         }
     }
 
-    private func controls(_ index: Int, viewport: TrendViewport?) -> some View {
+    private func controls(_ index: Int) -> some View {
         HStack(spacing: 6) {
-            Button { selectEvent(events[index - 1], viewport: viewport) } label: { Image(systemName: "chevron.left") }
+            Button { selectEvent(events[index - 1]) } label: { Image(systemName: "chevron.left") }
                 .disabled(index == 0).accessibilityLabel("Previous event")
             Menu {
                 ForEach(events.reversed()) { event in
                     Button {
-                        selectEvent(event, viewport: viewport)
+                        selectEvent(event)
                     } label: {
                         Text("\(event.timestamp.formatted(date: .abbreviated, time: .standard))   \(event.title)   \(ByteFormatting.signedDeltaString(event.delta))")
                     }
@@ -536,7 +525,7 @@ struct HistoryChart: View {
             } label: {
                 Text("Event \(index + 1) of \(events.count)")
             }.fixedSize()
-            Button { selectEvent(events[index + 1], viewport: viewport) } label: { Image(systemName: "chevron.right") }
+            Button { selectEvent(events[index + 1]) } label: { Image(systemName: "chevron.right") }
                 .disabled(index == events.count - 1).accessibilityLabel("Next event")
         }.controlSize(.small).fixedSize()
     }

@@ -214,7 +214,7 @@ struct TrendHistory {
     }
 
     private let samples: [TrendPoint]
-    private let notes: [TrendAnnotation]
+    private let anchors: [Date: Int64]
     let events: [TrendEvent]
     let readings: [Reading]
     let gaps: [Range<Date>]
@@ -234,54 +234,26 @@ struct TrendHistory {
 
         let low = domain.lowerBound
         let high = domain.upperBound
-        let visibleEvents = events.filter { $0.timestamp >= low && $0.timestamp <= high }
+        let visibleEvents = events.filter { domain.contains($0.timestamp) }
         let visibleGaps: [Range<Date>] = gaps.compactMap { gap in
-            let gLow = max(gap.lowerBound, low)
-            let gHigh = min(gap.upperBound, high)
-            return gLow < gHigh ? gLow..<gHigh : nil
+            let start = max(gap.lowerBound, low)
+            let end = min(gap.upperBound, high)
+            return start < end ? start..<end : nil
         }
 
-        guard !samples.isEmpty else {
-            return Slice(readings: Self.clipReadings(readings, to: domain), events: visibleEvents, gaps: visibleGaps)
-        }
+        // Downsample only inside the viewport so its first and last polls survive.
+        let start = TrendSeries.lowerBound(for: low, in: samples)
+        var end = TrendSeries.lowerBound(for: high, in: samples)
+        if end < samples.count, samples[end].timestamp == high { end += 1 }
+        let before = start > 0 ? samples[start - 1] : nil
+        let after = end < samples.count ? samples[end] : nil
 
-        // Binary-search raw samples overlapping `domain`, including one neighbor on each side
-        // so the curve extends cleanly to both viewport edges without prematurely clipping.
-        var retained: [Date: Int64] = [:]
-        let startIndex = max(0, TrendSeries.lowerBound(for: low, in: samples) - 1)
-        let endIndex = min(samples.count - 1, TrendSeries.upperBound(for: high, in: samples))
-        if startIndex <= endIndex {
-            for point in TrendSeries.downsample(Array(samples[startIndex...endIndex])) {
-                retained[point.timestamp] = point.usedBytes
-            }
-        }
-
-        for note in notes where note.timestamp >= low && note.timestamp <= high {
-            if let point = TrendSeries.exactSample(for: note, in: samples) {
-                retained[point.timestamp] = point.usedBytes
-            } else if let bytes = note.usedBytes {
-                retained[note.timestamp] = bytes
-            }
-        }
-        for event in events {
-            if let time = event.recovery, let bytes = event.after, time >= low && time <= high {
-                retained[time] = bytes
-            }
-        }
-        for gap in gaps where gap.upperBound >= low && gap.lowerBound <= high {
-            for edge in [gap.lowerBound, gap.upperBound] where edge >= low && edge <= high && retained[edge] == nil {
-                retained[edge] = TrendSeries.nearest(to: edge, in: samples)?.usedBytes
-            }
-        }
-
-        // Assign canonical segment indices using full-period gaps so sleep breaks never shift.
-        var segment = 0
-        let rawReadings: [Reading] = retained.sorted { $0.key < $1.key }.map { date, bytes in
-            while segment < gaps.count && date >= gaps[segment].upperBound { segment += 1 }
-            return Reading(id: date, bytes: bytes, segment: segment)
-        }
-
-        return Slice(readings: Self.clipReadings(rawReadings, to: domain), events: visibleEvents, gaps: visibleGaps)
+        // Compacted annotations can be closer to an edge than either neighboring poll.
+        let bounds = (before?.timestamp ?? full.lowerBound)...(after?.timestamp ?? full.upperBound)
+        var retained = anchors.filter { bounds.contains($0.key) }
+        for case let point? in [before, after] { retained[point.timestamp] = point.usedBytes }
+        let points = Self.makeReadings(samples[start..<end], retaining: retained, gaps: gaps)
+        return Slice(readings: Self.clipReadings(points, to: domain), events: visibleEvents, gaps: visibleGaps)
     }
 
     private static func clipReadings(_ readings: [Reading], to domain: ClosedRange<Date>) -> [Reading] {
@@ -351,10 +323,8 @@ struct TrendHistory {
 
     init(samples: [TrendPoint], notes: [TrendAnnotation]) {
         self.samples = samples
-        self.notes = notes
         events = TrendEvent.group(notes, samples: samples)
-        var retained = Dictionary(TrendSeries.downsample(samples).map { ($0.timestamp, $0.usedBytes) },
-                                  uniquingKeysWith: { _, latest in latest })
+        var retained: [Date: Int64] = [:]
         // Restore marker readings skipped by sampling or compacted out of volume history.
         var restored: [Date] = []
         for note in notes {
@@ -390,9 +360,19 @@ struct TrendHistory {
         }
         for date in extra { observe(date) }
         self.gaps = gaps
+        anchors = retained
+        readings = Self.makeReadings(samples[...], retaining: retained, gaps: gaps)
+    }
+
+    private static func makeReadings(_ samples: ArraySlice<TrendPoint>, retaining anchors: [Date: Int64],
+                                     gaps: [Range<Date>]) -> [Reading] {
+        var retained = anchors
+        for point in TrendSeries.downsample(Array(samples)) {
+            retained[point.timestamp] = point.usedBytes
+        }
         var segment = 0
-        readings = retained.sorted { $0.key < $1.key }.map { date, bytes in
-            if segment < gaps.count, date >= gaps[segment].upperBound { segment += 1 }
+        return retained.sorted { $0.key < $1.key }.map { date, bytes in
+            while segment < gaps.count, date >= gaps[segment].upperBound { segment += 1 }
             return Reading(id: date, bytes: bytes, segment: segment)
         }
     }
@@ -429,34 +409,21 @@ enum TrendSeries {
         return result
     }
 
-    static func lowerBound(for date: Date, in points: [TrendPoint]) -> Int {
-        var low = 0, high = points.count
-        while low < high {
-            let mid = low + (high - low) / 2
-            if points[mid].timestamp < date { low = mid + 1 } else { high = mid }
-        }
-        return low
-    }
-
-    static func upperBound(for date: Date, in points: [TrendPoint]) -> Int {
-        var low = 0, high = points.count
-        while low < high {
-            let mid = low + (high - low) / 2
-            if points[mid].timestamp <= date { low = mid + 1 } else { high = mid }
-        }
-        return low
-    }
-
     static func nearest(to date: Date, in points: [TrendPoint]) -> TrendPoint? {
         closest(to: date, in: points)
     }
 
-    static func closest<T: Identifiable>(to date: Date, in points: [T]) -> T? where T.ID == Date {
+    static func lowerBound<T: Identifiable>(for date: Date, in points: [T]) -> Int where T.ID == Date {
         var low = 0, high = points.count
         while low < high {
             let mid = low + (high - low) / 2
             if points[mid].id < date { low = mid + 1 } else { high = mid }
         }
+        return low
+    }
+
+    static func closest<T: Identifiable>(to date: Date, in points: [T]) -> T? where T.ID == Date {
+        let low = lowerBound(for: date, in: points)
         guard low > 0 else { return points.first }
         guard low < points.count else { return points.last }
         let before = points[low - 1], after = points[low]
