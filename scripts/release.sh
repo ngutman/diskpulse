@@ -6,6 +6,7 @@ cd "$ROOT_DIR"
 
 VERSION=""
 NOTARY_PROFILE="${DISKPULSE_NOTARY_PROFILE:-diskpulse-notary}"
+NOTARY_KEYCHAIN="${DISKPULSE_NOTARY_KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}"
 SKIP_NOTARIZE=0
 SKIP_GATES=0
 ALLOW_DIRTY=0
@@ -115,12 +116,17 @@ DMG_NAME="DiskPulse-${VERSION}-arm64.dmg"
 ZIP_PATH="$RELEASE_DIR/$ZIP_NAME"
 DMG_PATH="$RELEASE_DIR/$DMG_NAME"
 
+NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
+if [[ -n "$NOTARY_KEYCHAIN" && -f "$NOTARY_KEYCHAIN" ]]; then
+  NOTARY_ARGS+=(--keychain "$NOTARY_KEYCHAIN")
+fi
+
 if [[ "$SKIP_NOTARIZE" != "1" ]]; then
   echo "==> Packaging app zip for notarization..."
   ditto -c -k --keepParent dist/DiskPulse.app "$ZIP_PATH"
 
   echo "==> Submitting app to Apple Notary service (profile: $NOTARY_PROFILE)..."
-  xcrun notarytool submit "$ZIP_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun notarytool submit "$ZIP_PATH" "${NOTARY_ARGS[@]}" --wait
 
   echo "==> Stapling notarization ticket to DiskPulse.app..."
   xcrun stapler staple dist/DiskPulse.app
@@ -153,7 +159,7 @@ codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
 
 if [[ "$SKIP_NOTARIZE" != "1" ]]; then
   echo "==> Submitting $DMG_NAME to Apple Notary service..."
-  xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun notarytool submit "$DMG_PATH" "${NOTARY_ARGS[@]}" --wait
 
   echo "==> Stapling notarization ticket to $DMG_NAME..."
   xcrun stapler staple "$DMG_PATH"
