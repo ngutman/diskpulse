@@ -11,18 +11,19 @@
 <p align="center">
   <a href="https://github.com/ngutman/diskpulse/releases/latest"><img src="https://img.shields.io/github/v/release/ngutman/diskpulse?style=flat-square&color=3b82f6" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/macOS-15.0%2B%20%C2%B7%20Apple%20Silicon-3b82f6?style=flat-square" alt="macOS 15.0+ Apple Silicon" />
-  <img src="https://img.shields.io/badge/Engine-Blood%200.0.19-dc2626?style=flat-square" alt="Powered by Blood" />
+  <img src="https://img.shields.io/badge/Engine-Blood-dc2626?style=flat-square" alt="Powered by Blood" />
   <img src="https://img.shields.io/badge/UI-SwiftUI%20%2B%20AppKit-1f2937?style=flat-square" alt="SwiftUI + AppKit" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20Local%20%C2%B7%20Opt--in%20Cleanup-16a34a?style=flat-square" alt="100% Local · Opt-in cleanup" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-475569?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p align="center">
-  <a href="#powered-by-blood">Powered by Blood</a> &nbsp;·&nbsp;
+  <a href="#install">Install</a> &nbsp;·&nbsp;
   <a href="#features">Features</a> &nbsp;·&nbsp;
   <a href="#how-it-compares">How It Compares</a> &nbsp;·&nbsp;
+  <a href="#powered-by-blood">Powered by Blood</a> &nbsp;·&nbsp;
   <a href="#apfs--macos-accounting">APFS Accounting</a> &nbsp;·&nbsp;
-  <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
+  <a href="#build-from-source">Build from Source</a> &nbsp;·&nbsp;
   <a href="ARCHITECTURE.md">Architecture</a>
 </p>
 
@@ -42,21 +43,15 @@
 
 ---
 
-## Powered by Blood
+## Install
 
-DiskPulse's core monitoring engine ([`BloodCore/`](BloodCore/)) is written in **[Blood](https://blood-lang.org)** ([`anomalyco/blood`](https://github.com/anomalyco/blood)) — a memory-safe, zero-GC, zero-`unsafe` systems programming language with typed algebraic effects and structured concurrency — compiled to a native ARM64 static library (`libdiskpulse_blood.a`) linked into the macOS Tahoe Glass UI over Blood's `@export` C ABI.
+Requires **macOS 15.0+ (Apple Silicon)**.
 
-Benchmarked head-to-head against the original Swift 6 (`-O -wmo`) engine inside an isolated **macOS 15.7.7 (Apple Silicon, 4 vCPU, 8 GiB RAM) Tart VM** with 100% byte, hard-link, sparse-file, and UI parity:
+```bash
+brew install --cask ngutman/tap/diskpulse
+```
 
-| Workload | Swift 6 (`-O -wmo`) | Blood 0.0.19 (`--release`) | Improvement |
-| :--- | ---: | ---: | :--- |
-| **Rule Classification** (100,000 macOS paths) | 765.7 ms · 15.1 MiB | **54.0 ms · 1.6 MiB** | **14.2× faster · 9.3× less RAM** |
-| **Delta Computation** (50 × 2,000 items) | 138.5 ms · 13.6 MiB | **13.8 ms · 4.3 MiB** | **10.1× faster · 3.1× less RAM** |
-| **In-App APFS Scanner** (40,200 files via C ABI) | 33.4 ms | **17.0 ms** | **1.96× faster** |
-| **Real `/System/Volumes/Data`** (193,470 files) | 2.31 s · 161 ms user · 6.1 MiB | **1.91 s · 97 ms user · 4.3 MiB** | **1.21× faster · −40% user CPU · −29% RAM** |
-| **Live App Idle RSS** | 82.0 MiB | **71.9 MiB** | **−12% footprint** |
-
-Huge credit to Kit Langton and the **[Blood](https://blood-lang.org)** / **[Anomaly](https://github.com/anomalyco/blood)** team for building a systems language where zero-allocation work-stealing traversal, typed effect capabilities, and clean C-ABI interop work out of the box.
+Or download the signed and notarized `arm64` DMG from the [latest GitHub release](https://github.com/ngutman/diskpulse/releases/latest) (verify with `shasum -a 256 DiskPulse-*-arm64.dmg` against `SHA256SUMS.txt`), drag **DiskPulse.app** to **Applications**, and launch it to see it in your menu bar.
 
 ---
 
@@ -102,16 +97,25 @@ Huge credit to Kit Langton and the **[Blood](https://blood-lang.org)** / **[Anom
 
 ## Clean up space
 
-Select a file in **Explore → Items** and click **Add to cleanup** in the inspector. Keep browsing to add more, or click **Remove from cleanup** to undo a selection. The dashboard’s **Clean up** button shows the count and opens the picker. Only files you queued and DiskPulse can still verify start checked. Closing before any file action keeps your Explore selections. Uncheck files or use **Clear selection** to remove them from the queue. The **Advice** view groups storage by general guidance.
+DiskPulse is **read-only by default**; cleanup is strictly opt-in and reviewed before any file is touched:
 
-You can also open **Clean up** directly. It lists local disk images and flat installer packages directly in Downloads, Homebrew bottle downloads and Xcode build activity logs. System-managed simulator images stay protected. Check the full paths in **Review cleanup** before continuing.
+- **Queue from Explore or quick-picks** — Add files from **Explore → Items** (or open **Clean up** directly for Downloads `.dmg`/`.pkg` installers, Homebrew bottles, and Xcode build logs; system-managed simulator images stay protected).
+- **Move to Trash (reversible)** — Keeps files on disk with in-session **Put back** or batch-only permanent deletion. DiskPulse never empties your entire Trash.
+- **Delete permanently (explicit)** — Bypasses Trash only after a separate confirmation and reports net APFS container free-space change.
+- **Safe by default** — Re-verifies every queued file before acting; files in use, changed targets, symlinks, and cloud placeholders are excluded or skipped. Test safely with `--demo` (never touches real files).
 
-- **Move to Trash** keeps the files on disk. Use **Put back** in the same session to restore them, or delete only this batch permanently. After closing the sheet, restore files manually by dragging them out of Trash in Finder. If a name already exists in Trash, DiskPulse uses a unique name and shows its location. Put back always requires the original name to be free. DiskPulse never empties your entire Trash.
-- If you stop a batch or a file cannot be restored or deleted from Trash, use **Review remaining…** before closing. DiskPulse rechecks unresolved files and requires a new confirmation for permanent deletion.
-- **Delete permanently** bypasses Trash when used directly. This requires a separate confirmation and cannot be undone. The results show net free-space change across the APFS container. Snapshots, shared blocks and other disk activity can affect the reading.
-- Review checks whether DiskPulse can write to Trash without listing its contents. If it is unavailable, DiskPulse disables **Move to Trash** and explains how to check permissions. DiskPulse never switches from a failed move to permanent deletion. Files in use, changed targets, links and cloud placeholders are excluded or skipped.
+<details>
+<summary><strong>Cleanup safety &amp; edge-case details</strong></summary>
+<br />
+<ul>
+  <li><strong>Queue persistence:</strong> Only files you queued and DiskPulse can still verify start checked. Closing the sheet before any action keeps your Explore selections; uncheck items or use <strong>Clear selection</strong> to remove them. The <strong>Advice</strong> view groups storage by general guidance.</li>
+  <li><strong>Trash naming &amp; restore:</strong> After closing the sheet, restore files manually from Trash in Finder. If a name already exists in Trash, DiskPulse uses a unique name and shows its location; <strong>Put back</strong> requires the original name to be free.</li>
+  <li><strong>Interrupted batches:</strong> If you stop a batch or a file cannot be restored or deleted from Trash, use <strong>Review remaining…</strong> before closing. DiskPulse rechecks unresolved files and requires a new confirmation for permanent deletion.</li>
+  <li><strong>Permissions &amp; APFS readings:</strong> Review checks whether DiskPulse can write to Trash without listing its contents. If unavailable, <strong>Move to Trash</strong> is disabled with instructions and DiskPulse never falls back to permanent deletion. Snapshots, shared blocks, and concurrent disk activity can affect net free-space readings.</li>
+</ul>
+</details>
 
-Try the workflow with synthetic data using `--demo`. Demo cleanup never touches your files.
+---
 
 ## How It Compares
 
@@ -121,6 +125,36 @@ Try the workflow with synthetic data using `--demo`. Demo cleanup never touches 
 | Menu-bar radar &amp; burn-rate alerts | ✅ | ❌ | ❌ | 🟡 |
 | Honest APFS sparse, clones &amp; zero cloud hydration | ✅ | ✅ | ❌ | ❌ |
 | 100% local, open-source, read-only by default | ✅ MIT | 💲 Paid | 🍎 Built-in | 💲 Sub |
+
+---
+
+## Powered by Blood
+
+DiskPulse's core monitoring engine ([`BloodCore/`](BloodCore/)) is written in **[Blood](https://blood-lang.org)** ([`anomalyco/blood`](https://github.com/anomalyco/blood)) — a memory-safe, zero-GC, zero-`unsafe` systems programming language with typed algebraic effects and structured concurrency — compiled to a native ARM64 static library (`libdiskpulse_blood.a`) linked into the macOS Tahoe Glass UI over Blood's `@export` C ABI.
+
+| Rule Classification | Delta Engine | APFS Scanner | Idle Footprint |
+| :---: | :---: | :---: | :---: |
+| **14.2× faster**<br><sub>9.3× less RAM</sub> | **10.1× faster**<br><sub>3.1× less RAM</sub> | **1.96× faster**<br><sub>−40% user CPU on Data vol</sub> | **71.9 MiB RSS**<br><sub>−12% vs Swift 6</sub> |
+
+<details>
+<summary><strong>Full benchmark vs Swift 6 (macOS 15.7.7 Apple Silicon VM)</strong></summary>
+<br />
+
+Benchmarked head-to-head against the original Swift 6 (`-O -wmo`) engine vs Blood 0.0.19 (`--release`) inside an isolated **macOS 15.7.7 (Apple Silicon, 4 vCPU, 8 GiB RAM) Tart VM** with 100% byte, hard-link, sparse-file, and UI parity:
+
+| Workload | Swift 6 | Blood 0.0.19 | Gain |
+| :--- | ---: | ---: | :--- |
+| **Rule Classification**<br><sub>100,000 macOS paths</sub> | 765.7 ms<br><sub>15.1 MiB</sub> | **54.0 ms**<br><sub>1.6 MiB</sub> | **14.2× faster**<br><sub>9.3× less RAM</sub> |
+| **Delta Computation**<br><sub>50 × 2,000 items</sub> | 138.5 ms<br><sub>13.6 MiB</sub> | **13.8 ms**<br><sub>4.3 MiB</sub> | **10.1× faster**<br><sub>3.1× less RAM</sub> |
+| **In-App APFS Scanner**<br><sub>40,200 files via C ABI</sub> | 33.4 ms | **17.0 ms** | **1.96× faster** |
+| **Data Volume Walk**<br><sub>193,470 files</sub> | 2.31 s<br><sub>161 ms CPU · 6.1 MiB</sub> | **1.91 s**<br><sub>97 ms CPU · 4.3 MiB</sub> | **1.21× faster**<br><sub>−40% CPU · −29% RAM</sub> |
+| **Live App Idle RSS** | 82.0 MiB | **71.9 MiB** | **−12% RAM** |
+
+</details>
+
+<br />
+
+Huge credit to Kit Langton and the **[Blood](https://blood-lang.org)** / **[Anomaly](https://github.com/anomalyco/blood)** team for building a systems language where zero-allocation work-stealing traversal, typed effect capabilities, and clean C-ABI interop work out of the box.
 
 ---
 
@@ -153,23 +187,7 @@ Try the workflow with synthetic data using `--demo`. Demo cleanup never touches 
 
 ---
 
-## Quick Start
-
-### Install (macOS 15.0+ · Apple Silicon)
-
-With Homebrew:
-
-```bash
-brew install --cask ngutman/tap/diskpulse
-```
-
-Or download the signed and notarized `arm64` DMG from the [latest GitHub release](https://github.com/ngutman/diskpulse/releases/latest).
-To verify the download, compare `shasum -a 256 DiskPulse-*-arm64.dmg` with the matching entry in `SHA256SUMS.txt`.
-Open the DMG and drag **DiskPulse.app** to **Applications**.
-
-Launch **DiskPulse** from Applications to see it in your menu bar.
-
-### Build from Source
+## Build from Source
 
 Requires **macOS 15.0+ (Apple Silicon)**, **Xcode 16+ / Swift 6.0+**, and the **[Blood](https://blood-lang.org) toolchain** (`anomalyco/blood`).
 
@@ -197,13 +215,13 @@ open dist/DiskPulse.app
 ./dist/DiskPulse.app/Contents/MacOS/DiskPulse --demo
 ```
 
+### Benchmark the scanner
+
+From a source checkout on macOS, run `./scripts/benchmark-scanner.sh` to time a metadata-only walk of the Data volume and Nix, if mounted. This uses the terminal's permissions and default exclusions, prints aggregate measurements, and leaves the app database alone.
+
+To compare against another revision, run `./scripts/benchmark-scanner.sh --warmup origin/main` (five full passes including a labeled warmup). See [measurement details](ARCHITECTURE.md#full-scan-scheduling-and-measurement) for how to interpret elapsed time, CPU time, and peak memory.
+
 ---
-
-## Benchmark the scanner
-
-From a source checkout on macOS, run `./scripts/benchmark-scanner.sh` to time a metadata-only walk of the Data volume and Nix, if mounted. This uses the terminal’s permissions and the default exclusions. It prints aggregate measurements and leaves the app database alone.
-
-To compare against a compatible revision, run `./scripts/benchmark-scanner.sh --warmup origin/main`. This performs five full passes, including a labeled warmup that you can exclude from the comparison. Compare elapsed time alongside CPU time and peak memory. [Measurement details](ARCHITECTURE.md#full-scan-scheduling-and-measurement) explain how to interpret the results.
 
 ## Optional Setup &amp; Diagnostics
 
@@ -231,8 +249,7 @@ DiskPulse ships with an off-by-default diagnostics flight recorder for inspectin
 
 ---
 
-## Credits, Architecture &amp; License
+## Architecture &amp; License
 
-- Core storage scanning, classification, delta, and alert engines are built with **[Blood](https://blood-lang.org)** ([`anomalyco/blood`](https://github.com/anomalyco/blood)).
 - See [ARCHITECTURE.md](ARCHITECTURE.md) for the module layout, APFS accounting model, and the opt-in cleanup boundary (`CleanupSession` + `CleanupExecutor`).
 - Released under the [MIT License](LICENSE).

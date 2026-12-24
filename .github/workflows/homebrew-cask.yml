@@ -1,0 +1,145 @@
+name: Update & Verify Homebrew Cask
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (defaults to latest release)"
+        required: false
+        type: string
+      verify_only:
+        description: "Skip updating the tap and only verify the published cask"
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    # Weekly drift check: ensure Homebrew tap matches the latest GitHub Release
+    - cron: "0 14 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homebrew-cask
+  cancel-in-progress: false
+
+jobs:
+  update-cask:
+    name: Update ngutman/homebrew-tap
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.verify_only)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Resolve release version & DMG SHA-256
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG:-$INPUT_VERSION}"
+          if [[ -z "$VERSION" ]]; then
+            VERSION="$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName)"
+          fi
+          VERSION="${VERSION#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          DMG_NAME="DiskPulse-${VERSION}-arm64.dmg"
+          SUMS_URL="https://github.com/${{ github.repository }}/releases/download/v${VERSION}/SHA256SUMS.txt"
+
+          SUMS=""
+          for attempt in 1 2 3 4 5 6; do
+            if SUMS="$(curl -fsSL "$SUMS_URL" 2>/dev/null)"; then
+              break
+            fi
+            echo "Waiting for SHA256SUMS.txt (attempt $attempt/6)..."
+            sleep 10
+          done
+          [[ -n "$SUMS" ]] || { echo "ERROR: Could not download $SUMS_URL" >&2; exit 1; }
+
+          SHA="$(awk -v file="$DMG_NAME" '$2 == file { print $1; exit }' <<< "$SUMS")"
+          [[ "$SHA" =~ ^[0-9a-fA-F]{64}$ ]] || {
+            echo "ERROR: Could not extract valid SHA-256 for $DMG_NAME from SHA256SUMS.txt" >&2
+            exit 1
+          }
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Resolved v${VERSION} -> ${SHA}"
+
+      - name: Checkout ngutman/homebrew-tap
+        uses: actions/checkout@v4
+        with:
+          repository: ngutman/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: homebrew-tap
+
+      - name: Update Casks/diskpulse.rb
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          SHA256: ${{ steps.resolve.outputs.sha256 }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys
+
+          version = os.environ["VERSION"]
+          sha256 = os.environ["SHA256"]
+          path = pathlib.Path("homebrew-tap/Casks/diskpulse.rb")
+          text = path.read_text(encoding="utf-8")
+
+          text, v_count = re.subn(
+              r'^(\s*version\s+)"[^"]*"',
+              rf'\1"{version}"',
+              text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          text, s_count = re.subn(
+              r'^(\s*sha256\s+)"[^"]*"',
+              rf'\1"{sha256}"',
+              text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if v_count != 1 or s_count != 1:
+              sys.exit(f"Expected 1 version and 1 sha256 match, got {v_count} and {s_count}")
+
+          path.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Commit & push tap update
+        working-directory: homebrew-tap
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet Casks/diskpulse.rb; then
+            echo "Casks/diskpulse.rb is already up to date for v${VERSION}."
+            exit 0
+          fi
+          git add Casks/diskpulse.rb
+          git commit -m "diskpulse ${VERSION}"
+          git push origin HEAD:main
+
+  verify-cask:
+    name: Verify Homebrew Cask (macOS)
+    needs: [update-cask]
+    if: always() && (needs.update-cask.result == 'success' || needs.update-cask.result == 'skipped')
+    runs-on: macos-15
+    steps:
+      - name: Checkout DiskPulse
+        uses: actions/checkout@v4
+
+      - name: Verify cask metadata, audit, and install
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_VERSION: ${{ needs.update-cask.outputs.version || inputs.version }}
+        run: |
+          if [[ -n "$TARGET_VERSION" ]]; then
+            ./scripts/verify-cask.sh "$TARGET_VERSION" --brew --install
+          else
+            ./scripts/verify-cask.sh --brew --install
+          fi

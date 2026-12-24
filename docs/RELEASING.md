@@ -69,6 +69,20 @@ gh release create v0.4.0 \
   --notes-file dist/release/RELEASE_NOTES.md
 ```
 
+### 7. Verify the Homebrew cask update
+
+Publishing the GitHub Release automatically triggers [`.github/workflows/homebrew-cask.yml`](../.github/workflows/homebrew-cask.yml), which:
+
+1. Reads the `DiskPulse-<version>-arm64.dmg` SHA-256 from the release's `SHA256SUMS.txt`.
+2. Updates `Casks/diskpulse.rb` in `ngutman/homebrew-tap` using the `HOMEBREW_TAP_DEPLOY_KEY` deploy key secret.
+3. Runs `./scripts/verify-cask.sh <version> --brew --install` on `macos-15` to audit, install, and verify the installed app's `CFBundleShortVersionString`.
+
+The workflow also runs weekly on a schedule to catch any drift between the latest GitHub Release and the tap. To verify locally at any time:
+
+```bash
+./scripts/verify-cask.sh 0.4.0 --brew
+```
+
 ## Changelog Conventions
 
 - Format follows Keep a Changelog: `## [X.Y.Z] — YYYY-MM-DD` with `### Added`, `### Changed`, `### Fixed`, `### Removed`, `### Security` subsections.
