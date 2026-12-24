@@ -2,6 +2,16 @@
 
 All notable changes to DiskPulse are documented in this file.
 
+## [0.4.1] — 2026-12-24
+
+### Added
+- **Expanded Cleanup Queue:** Allow queuing protected locations, folders, and outside-home items for cleanup with explicit caution warnings and directory safety preflight checks (#14).
+- **Automated Homebrew Cask Release & Verification:** Added `.github/workflows/homebrew-cask.yml` and `scripts/verify-cask.sh` to automatically update `ngutman/homebrew-tap` and verify `brew audit` + `brew install` on every published GitHub Release.
+
+### Changed
+- **Verification & CI Performance:** Sped up `scripts/check.sh` gates by ~5× via parallel test execution, fast fixture FD checks, and cached bundle artifacts (#15).
+- **Documentation:** Streamlined the README layout (moving Install up and making the Blood benchmark table compact and collapsible) and updated Apple Silicon / Homebrew install instructions.
+
 ## [0.4.0] — 2026-12-23
 
 ### Added
