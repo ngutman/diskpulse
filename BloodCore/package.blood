@@ -7,4 +7,5 @@ Package {
             include_dirs: ["csrc"]
         }
     }
+    toolchain: "0.0.22"
 }

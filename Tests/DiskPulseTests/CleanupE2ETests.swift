@@ -457,10 +457,7 @@ import os
     func testSettingsRevokeOpenConfirmation() async throws {
         let home = try fixture()
         let target = try write(home, "Downloads/File.pkg")
-        let model = AppViewModel(source: DemoDataSource())
-        let defaults = UserDefaults.standard
-        let old = defaults.object(forKey: AppViewModel.excludedPathsKey)
-        defer { defaults.set(old, forKey: AppViewModel.excludedPathsKey) }
+        let model = AppViewModel(source: DemoDataSource(), defaults: isolatedDefaults())
         model.excludedPaths = []
         let session = await prepare(home)
         model.cleanup = session

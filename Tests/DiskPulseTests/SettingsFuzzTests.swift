@@ -250,33 +250,10 @@ final class SettingsFuzzTests: XCTestCase {
         AppViewModel.redactExportsKey
     ]
 
-    @MainActor private var savedDefaults: [String: Any] = [:]
-
-    @MainActor
-    override func setUp() async throws {
-        savedDefaults = [:]
-        for key in Self.allSettingsKeys {
-            if let existing = UserDefaults.standard.object(forKey: key) {
-                savedDefaults[key] = existing
-            }
-            UserDefaults.standard.removeObject(forKey: key)
-        }
-    }
-
-    @MainActor
-    override func tearDown() async throws {
-        for key in Self.allSettingsKeys {
-            if let existing = savedDefaults[key] {
-                UserDefaults.standard.set(existing, forKey: key)
-            } else {
-                UserDefaults.standard.removeObject(forKey: key)
-            }
-        }
-    }
-
     // 1. Adversarial / Corrupted UserDefaults Fuzzing (1,500 iterations)
     @MainActor
     func testAdversarialUserDefaultsFuzz() {
+        let defaults = isolatedDefaults()
         var rng = SettingsRNG(seed: baseSeed ^ 0x1001)
         let weirdStrings = [
             "", " ", "\n", "Dark", "Light", "System", "30d", "1h", "15m", "2h", "24h", "7d",
@@ -300,22 +277,22 @@ final class SettingsFuzzTests: XCTestCase {
         let source = JitteredRecordingDataSource()
 
         for iter in 0..<1_500 {
-            for key in Self.allSettingsKeys { UserDefaults.standard.removeObject(forKey: key) }
+            for key in Self.allSettingsKeys { defaults.removeObject(forKey: key) }
 
             // Randomly corrupt every key with either plausible, boundary, or wrong-typed plist values
             for key in Self.allSettingsKeys {
                 switch rng.nextInt(7) {
                 case 0: break // missing
-                case 1: UserDefaults.standard.set(rng.pick(weirdStrings), forKey: key)
-                case 2: UserDefaults.standard.set(rng.pick(weirdNumbers), forKey: key)
-                case 3: UserDefaults.standard.set(rng.nextBool(), forKey: key)
-                case 4: UserDefaults.standard.set(rng.pick(weirdArrays), forKey: key)
-                case 5: UserDefaults.standard.set(Data([0xDE, 0xAD, 0xBE, 0xEF]), forKey: key)
-                default: UserDefaults.standard.set(["nested": rng.nextInt(100)], forKey: key)
+                case 1: defaults.set(rng.pick(weirdStrings), forKey: key)
+                case 2: defaults.set(rng.pick(weirdNumbers), forKey: key)
+                case 3: defaults.set(rng.nextBool(), forKey: key)
+                case 4: defaults.set(rng.pick(weirdArrays), forKey: key)
+                case 5: defaults.set(Data([0xDE, 0xAD, 0xBE, 0xEF]), forKey: key)
+                default: defaults.set(["nested": rng.nextInt(100)], forKey: key)
                 }
             }
 
-            let model = AppViewModel(source: source)
+            let model = AppViewModel(source: source, defaults: defaults)
 
             // Invariant 1: defaultWindow must be one of the picker's toolbarWindows
             XCTAssertTrue(
@@ -355,7 +332,7 @@ final class SettingsFuzzTests: XCTestCase {
     func testExcludedPathInputFuzz() {
         var rng = SettingsRNG(seed: baseSeed ^ 0x2002)
         let source = JitteredRecordingDataSource()
-        let model = AppViewModel(source: source)
+        let model = AppViewModel(source: source, defaults: isolatedDefaults())
 
         let corpus = [
             "", "   ", "\t\n", ".", "..", "relative/path", "foo/bar",
@@ -420,7 +397,7 @@ final class SettingsFuzzTests: XCTestCase {
         var rng = SettingsRNG(seed: baseSeed ^ 0x3003)
         let source = JitteredRecordingDataSource()
         source.injectJitter = true
-        let model = AppViewModel(source: source)
+        let model = AppViewModel(source: source, defaults: isolatedDefaults())
 
         // Drain initial sync from init()
         try? await Task.sleep(for: .milliseconds(60))
@@ -671,7 +648,7 @@ final class SettingsFuzzTests: XCTestCase {
 
         // Extreme snapshots through MenuBarLabel
         let source = JitteredRecordingDataSource()
-        let model = AppViewModel(source: source)
+        let model = AppViewModel(source: source, defaults: isolatedDefaults())
         let ceilings: [Int64] = [0, -1, 1, 1_000_000_000, Int64.max]
         for ceiling in ceilings {
             for free in [Int64(0), -100, ceiling / 2, ceiling] {
@@ -699,7 +676,7 @@ final class SettingsFuzzTests: XCTestCase {
     func testOffscreenSettingsViewRenderFuzz() {
         _ = NSApplication.shared
         let source = JitteredRecordingDataSource()
-        let model = AppViewModel(source: source)
+        let model = AppViewModel(source: source, defaults: isolatedDefaults())
 
         // Populate a stress list of 35 excluded paths (including long + Unicode)
         for i in 0..<35 {

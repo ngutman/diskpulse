@@ -157,7 +157,9 @@ rg_must_be_empty "Sources/DiskPulseCore must stay UI-free (no SwiftUI/AppKit imp
 # ---------------------------------------------------------------------------
 # Gate 4: Full Swift build & test suite
 # ---------------------------------------------------------------------------
-step "4/6 Full test suite (swift test --parallel)"
+step "4/6 BloodCore and Swift tests"
+./Tests/Scripts/build-blood.sh
+./scripts/build-blood.sh --test
 swift test --parallel
 
 # ---------------------------------------------------------------------------

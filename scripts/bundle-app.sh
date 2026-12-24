@@ -32,31 +32,7 @@ CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
 
-BLOOD_BIN="${BLOOD_BIN:-$(command -v blood || echo "$HOME/.blood/bin/blood")}"
-if [[ ! -x "$BLOOD_BIN" ]]; then
-  echo "ERROR: Blood compiler not found (set BLOOD_BIN or install to ~/.blood/bin/blood)." >&2
-  exit 1
-fi
-
-BLOOD_LIB="$ROOT_DIR/BloodCore/build/libdiskpulse_blood.a"
-BLOOD_HDR="$ROOT_DIR/BloodCore/build/diskpulse_blood.h"
-NEED_BLOOD_BUILD=0
-if [[ "${DISKPULSE_FORCE_BLOOD_REBUILD:-0}" == "1" || ! -f "$BLOOD_LIB" || ! -f "$BLOOD_HDR" ]]; then
-  NEED_BLOOD_BUILD=1
-elif [[ -n "$(find "$ROOT_DIR/BloodCore" -maxdepth 4 \( -name '*.blood' -o -name 'Blood.toml' \) -newer "$BLOOD_LIB" 2>/dev/null | head -n 1)" ]]; then
-  NEED_BLOOD_BUILD=1
-fi
-
-if [[ "$NEED_BLOOD_BUILD" == "1" ]]; then
-  echo "==> Building BloodCore static library (arm64, release)..."
-  (
-    cd "$ROOT_DIR/BloodCore"
-    mkdir -p build
-    "$BLOOD_BIN" build diskpulse_blood --release --emit staticlib --emit-header build/diskpulse_blood.h -o build/libdiskpulse_blood.a
-  )
-else
-  echo "==> BloodCore static library up to date (skipping rebuild)."
-fi
+"$ROOT_DIR/scripts/build-blood.sh"
 
 ARCH_FLAGS=(--arch arm64)
 echo "==> Building $APP_NAME ($CONFIG, arm64)..."

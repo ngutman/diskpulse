@@ -192,22 +192,19 @@ Huge credit to Kit Langton and the **[Blood](https://blood-lang.org)** / **[Anom
 Requires **macOS 15.0+ (Apple Silicon)**, **Xcode 16+ / Swift 6.0+**, and the **[Blood](https://blood-lang.org) toolchain** (`anomalyco/blood`).
 
 ```bash
-# 1. Install the Blood toolchain (once)
-curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
-export PATH="$HOME/.blood/bin:$PATH"
-
-# 2. Clone the repository
+# 1. Clone the repository
 git clone https://github.com/ngutman/diskpulse.git
 cd diskpulse
 
-# 3. Test & build the Blood core static library
-(cd BloodCore && blood test && mkdir -p build && \
-  blood build diskpulse_blood --release --emit staticlib --emit-header build/diskpulse_blood.h -o build/libdiskpulse_blood.a)
+# 2. Install the Blood version pinned in BloodCore/package.blood
+version=$(awk -F'"' '/toolchain:/ {print $2}' BloodCore/package.blood)
+curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" | sh -s -- --version "$version"
+export PATH="$HOME/.blood/bin:$PATH"
 
-# 4. Run the full test suite (unit, integration, regression & fuzz tests)
-swift test
+# 3. Check and test BloodCore, build its static library, and run Swift tests
+./scripts/check.sh --fast
 
-# 5. Build & sign standalone DiskPulse.app
+# 4. Build & sign standalone DiskPulse.app
 ./scripts/bundle-app.sh release
 open dist/DiskPulse.app
 

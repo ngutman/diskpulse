@@ -235,9 +235,7 @@ final class LiveDataSourceTests: XCTestCase {
 
     @MainActor
     func testDiagnosticsOffByDefaultAndToggleable() async throws {
-        UserDefaults.standard.removeObject(forKey: AppViewModel.diagnosticsEnabledKey)
-        defer { UserDefaults.standard.removeObject(forKey: AppViewModel.diagnosticsEnabledKey) }
-        let model = AppViewModel(source: DemoDataSource())
+        let model = AppViewModel(source: DemoDataSource(), defaults: isolatedDefaults())
         XCTAssertFalse(model.diagnosticsEnabled, "Developer diagnostics must be off by default")
         XCTAssertFalse(model.showingDiagnostics)
 
@@ -256,17 +254,8 @@ final class LiveDataSourceTests: XCTestCase {
 
     @MainActor
     func testSettingsDefaultsAndPersistence() {
-        let keys = [
-            AppViewModel.showInDockKey, AppViewModel.openDashboardOnLaunchKey,
-            AppViewModel.menuBarReadoutKey, AppViewModel.menuBarIncludePurgeableKey,
-            AppViewModel.menuBarSurgeThresholdKey, AppViewModel.scanPacingKey,
-            AppViewModel.excludedPathsKey, AppViewModel.gitInspectionKey,
-            AppViewModel.redactExportsKey, AppViewModel.appearanceKey, AppViewModel.defaultWindowKey
-        ]
-        for k in keys { UserDefaults.standard.removeObject(forKey: k) }
-        defer { for k in keys { UserDefaults.standard.removeObject(forKey: k) } }
-
-        let model = AppViewModel(source: DemoDataSource())
+        let defaults = isolatedDefaults()
+        let model = AppViewModel(source: DemoDataSource(), defaults: defaults)
         XCTAssertFalse(model.showInDock)
         XCTAssertEqual(model.menuBarReadout, .iconOnly)
         XCTAssertEqual(model.menuBarSurgeThresholdGB, 1.0)
@@ -281,7 +270,13 @@ final class LiveDataSourceTests: XCTestCase {
         model.addExcludedPath("relative/ignored")
         XCTAssertEqual(model.excludedPaths, ["~/Library/Caches/Scratch"])
 
-        let reloaded = AppViewModel(source: DemoDataSource())
+        // Interleave another worker's settings reset before reloading.
+        let other = AppViewModel(source: DemoDataSource(), defaults: isolatedDefaults())
+        XCTAssertFalse(other.showInDock)
+        other.scanPacing = .balanced
+        other.excludedPaths = []
+
+        let reloaded = AppViewModel(source: DemoDataSource(), defaults: defaults)
         XCTAssertTrue(reloaded.showInDock)
         XCTAssertEqual(reloaded.menuBarReadout, .stacked)
         XCTAssertEqual(reloaded.menuBarSurgeThresholdGB, 5.0)
