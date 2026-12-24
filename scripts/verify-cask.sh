@@ -93,14 +93,18 @@ echo "    url     : reachable ($DMG_URL)"
 
 if [[ "$RUN_BREW" == "1" ]]; then
   echo "==> Running Homebrew audit..."
-  brew tap "$TAP_NAME"
-  brew update
-  brew audit --cask --strict "$TAP_NAME/$CASK_NAME"
+  HOMEBREW_NO_AUTO_UPDATE=1 brew tap "$TAP_NAME"
+  TAP_DIR="$(brew --repository "$TAP_NAME")"
+  if [[ -d "$TAP_DIR/.git" ]]; then
+    git -C "$TAP_DIR" pull --ff-only --quiet
+  fi
+  brew trust "$TAP_NAME" 2>/dev/null || true
+  HOMEBREW_NO_AUTO_UPDATE=1 brew audit --cask --strict "$TAP_NAME/$CASK_NAME"
 fi
 
 if [[ "$RUN_INSTALL" == "1" ]]; then
   echo "==> Installing cask and verifying app bundle version..."
-  brew install --cask "$TAP_NAME/$CASK_NAME"
+  HOMEBREW_NO_AUTO_UPDATE=1 brew install --cask "$TAP_NAME/$CASK_NAME"
   INSTALLED_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/DiskPulse.app/Contents/Info.plist)"
   [[ "$INSTALLED_VERSION" == "$VERSION" ]] || fail "Installed app version '$INSTALLED_VERSION' != '$VERSION'."
   echo "    installed: DiskPulse.app $INSTALLED_VERSION"
