@@ -169,7 +169,7 @@ struct ItemInspectorView: View {
             } else if !isAbsentFromLatestScan,
                       let location = CleanupCategory.discoverableLocation(item.path),
                       location.path == "~/" + location.category.root,
-                      item.isDirectory == true || item.isRemainder {
+                      item.isRemainder {
                 Button("Browse \(location.category.rawValue.lowercased())…") { model.openCleanup(location.category) }
                     .buttonStyle(GlassButton())
             } else if !isAbsentFromLatestScan, let reason = CleanupCategory.protectionReason(item) {

@@ -39,24 +39,28 @@ package enum CleanupCategory: String, CaseIterable, Sendable {
         "/usr", "/bin", "/sbin", "/etc", "/volumes"
     ]
 
+    private static func pathSegments(_ normalizedPath: String) -> [String]? {
+        let rest: Substring
+        if normalizedPath.hasPrefix("~/") { rest = normalizedPath.dropFirst(2) }
+        else if normalizedPath.hasPrefix("/") { rest = normalizedPath.dropFirst(1) }
+        else { return nil }
+        let parts = rest.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        return parts.isEmpty ? nil : parts
+    }
+
     package static func isProtectedUserPath(_ normalizedPath: String) -> Bool {
-        guard normalizedPath.hasPrefix("~/") else { return true }
-        let parts = normalizedPath.dropFirst(2)
-            .split(separator: "/", omittingEmptySubsequences: false)
-            .map(String.init)
-        guard let first = parts.first?.lowercased() else { return true }
+        guard normalizedPath.hasPrefix("~/"), let parts = pathSegments(normalizedPath),
+              let first = parts.first?.lowercased() else { return true }
         if protectedTopLevelHomeDirs.contains(first) { return true }
         if first == "library" {
             guard parts.count >= 3, allowedLibrarySubdirs.contains(parts[1].lowercased()) else {
                 return true
             }
         }
-        for folder in parts.dropLast() {
+        return parts.dropLast().contains { folder in
             let lower = folder.lowercased()
-            if lower == ".git" { return true }
-            if opaqueBundleSuffixes.contains(where: { lower.hasSuffix($0) }) { return true }
+            return lower == ".git" || opaqueBundleSuffixes.contains { lower.hasSuffix($0) }
         }
-        return false
     }
 
     package static func discoverableLocation(_ path: String, home: String = NSHomeDirectory()) -> (category: Self, path: String)? {
@@ -97,21 +101,8 @@ package enum CleanupCategory: String, CaseIterable, Sendable {
 
     package static func accepts(_ location: (category: Self, path: String)) -> Bool {
         if location.category == .selected {
-            let path = location.path
-            guard !blockedRootPaths.contains(path.lowercased()) else { return false }
-            let parts: [String]
-            if path.hasPrefix("~/") {
-                parts = path.dropFirst(2)
-                    .split(separator: "/", omittingEmptySubsequences: false)
-                    .map(String.init)
-            } else if path.hasPrefix("/") {
-                parts = path.dropFirst(1)
-                    .split(separator: "/", omittingEmptySubsequences: false)
-                    .map(String.init)
-            } else {
-                return false
-            }
-            guard !parts.isEmpty else { return false }
+            guard !blockedRootPaths.contains(location.path.lowercased()),
+                  let parts = pathSegments(location.path) else { return false }
             return parts.allSatisfy(safeDirectorySegment)
         }
         let prefix = "~/" + location.category.root + "/"
@@ -132,10 +123,9 @@ package enum CleanupCategory: String, CaseIterable, Sendable {
         let isDir = isDirectoryOverride ?? (item.isDirectory == true)
         let normalized = RuleEngine.normalizedPath(item.path, home: home)
         let isOutsideHome = !normalized.hasPrefix("~/")
-        let lowerLeaf = (normalized as NSString).lastPathComponent.lowercased()
-        let parts: [String] = normalized.hasPrefix("~/")
-            ? normalized.dropFirst(2).split(separator: "/").map(String.init)
-            : normalized.dropFirst(1).split(separator: "/").map(String.init)
+        let parts = pathSegments(normalized) ?? []
+        let lowerLeaf = (parts.last ?? "").lowercased()
+        let isApp = lowerLeaf.hasSuffix(".app")
 
         var tags = [String]()
         var reasons = [String]()
@@ -152,7 +142,7 @@ package enum CleanupCategory: String, CaseIterable, Sendable {
             reasons.append("Managed by \(item.software) — prefer managing it inside the app.")
         }
 
-        let inGit = parts.dropLast().contains { $0.lowercased() == ".git" } || lowerLeaf == ".git"
+        let inGit = parts.contains { $0.lowercased() == ".git" }
         let isOpaqueBundle = isDir && opaqueBundleSuffixes.contains { lowerLeaf.hasSuffix($0) }
         let inOpaqueBundle = parts.dropLast().contains { seg in
             opaqueBundleSuffixes.contains { seg.lowercased().hasSuffix($0) }
@@ -161,8 +151,8 @@ package enum CleanupCategory: String, CaseIterable, Sendable {
             tags.append("Protected (.git)")
             reasons.append("Inside a .git folder — deleting can corrupt repository history.")
         } else if isOpaqueBundle {
-            tags.append(lowerLeaf.hasSuffix(".app") ? "App bundle" : "Protected bundle")
-            reasons.append("Removes the entire \(lowerLeaf.hasSuffix(".app") ? "application" : "package") bundle.")
+            tags.append(isApp ? "App bundle" : "Protected bundle")
+            reasons.append("Removes the entire \(isApp ? "application" : "package") bundle.")
         } else if inOpaqueBundle {
             tags.append("Protected bundle")
             reasons.append("Inside a protected app, VM, or archive bundle.")
@@ -194,31 +184,20 @@ package enum CleanupCategory: String, CaseIterable, Sendable {
 
         guard !tags.isEmpty else { return nil }
 
-        let title: String
-        if isOutsideHome && item.cleanup == .manageInApp {
-            title = "Outside your home folder & app-managed"
-        } else if isOutsideHome && item.cleanup == .systemManaged {
-            title = "Outside your home folder & managed by macOS"
-        } else if isOutsideHome && isOpaqueBundle {
-            title = lowerLeaf.hasSuffix(".app") ? "Application bundle outside ~/" : "Protected bundle outside ~/"
-        } else if isOutsideHome {
-            title = "Outside your home folder"
-        } else if inGit {
-            title = "Protected Git repository data"
-        } else if item.cleanup == .systemManaged {
-            title = "Managed by macOS"
-        } else if item.cleanup == .manageInApp {
-            title = "App-managed item"
-        } else if isOpaqueBundle {
-            title = lowerLeaf.hasSuffix(".app") ? "Application bundle" : "Protected bundle"
-        } else if isDir {
-            title = "Folder and contents"
-        } else {
-            title = "Protected item"
+        let title: String = switch (isOutsideHome, item.cleanup, inGit, isOpaqueBundle, isDir) {
+        case (true, .manageInApp, _, _, _): "Outside your home folder & app-managed"
+        case (true, .systemManaged, _, _, _): "Outside your home folder & managed by macOS"
+        case (true, _, _, true, _): isApp ? "Application bundle outside ~/" : "Protected bundle outside ~/"
+        case (true, _, _, _, _): "Outside your home folder"
+        case (_, _, true, _, _): "Protected Git repository data"
+        case (_, .systemManaged, _, _, _): "Managed by macOS"
+        case (_, .manageInApp, _, _, _): "App-managed item"
+        case (_, _, _, true, _): isApp ? "Application bundle" : "Protected bundle"
+        case (_, _, _, _, true): "Folder and contents"
+        default: "Protected item"
         }
 
-        let message = reasons.prefix(2).joined(separator: " ")
-        return CleanupCaution(tags: tags, title: title, message: message, isOutsideHome: isOutsideHome)
+        return CleanupCaution(tags: tags, title: title, message: reasons.prefix(2).joined(separator: " "), isOutsideHome: isOutsideHome)
     }
 
     package static func protectionReason(_ item: ClassifiedItem, home: String = NSHomeDirectory()) -> String? {
@@ -243,10 +222,7 @@ package enum CleanupCategory: String, CaseIterable, Sendable {
     }
 
     package static func safeName(_ name: String) -> Bool {
-        !name.isEmpty && !name.hasPrefix(".") && !name.contains("/") && !name.contains(":") &&
-        name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&
-        name.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) &&
-            !CharacterSet.illegalCharacters.contains($0) && !CharacterSet.newlines.contains($0) }
+        !name.hasPrefix(".") && safeDirectorySegment(name)
     }
 
     package func allows(_ name: String) -> Bool {

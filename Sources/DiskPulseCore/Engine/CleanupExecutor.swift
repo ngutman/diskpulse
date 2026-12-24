@@ -207,10 +207,11 @@ package actor CleanupExecutor: CleanupStore {
     }
 
     private func selectedCandidate(parent: Directory, name: String, displayPath: String,
-                                   bytes: Int64, caution: CleanupCaution?) -> Record? {
+                                   bytes: Int64, caution: CleanupCaution?,
+                                   precomputedStamp: Fingerprint? = nil) -> Record? {
         let full = parent.path + "/" + name
         guard CleanupCategory.selected.allows(name),
-              let stamp = try? parent.file(name, allowProtected: true),
+              let stamp = precomputedStamp ?? (try? parent.file(name, allowProtected: true)),
               !exclusions.contains(displayPath, includesSubtrees: stamp.isDirectory),
               !exclusions.contains(full, includesSubtrees: stamp.isDirectory) else { return nil }
         let file = CleanupFile(
@@ -222,6 +223,17 @@ package actor CleanupExecutor: CleanupStore {
             caution: caution
         )
         return Record(file: file, originalFolder: parent.path, originalParent: parent.inode, stamp: stamp)
+    }
+
+    private static func matchesModified(_ date: Date?, stamp: Fingerprint) -> Bool {
+        guard let date else { return true }
+        let observed = date.timeIntervalSince1970
+        guard observed.isFinite else { return false }
+        let modified = Double(stamp.modified) + Double(stamp.modifiedNS) / 1e9
+        // Full directory scans report whole-second mtime; probeFiles reports sub-second mtime.
+        return observed.truncatingRemainder(dividingBy: 1) == 0
+            ? observed == Double(stamp.modified)
+            : abs(observed - modified) < 0.000001
     }
 
     private func resolvedFilesystemPath(for locationPath: String, rawItemPath: String) -> String {
@@ -248,47 +260,26 @@ package actor CleanupExecutor: CleanupStore {
             let full = (home + location.path.dropFirst()) as NSString
             guard let parent = try? Directory(full.deletingLastPathComponent, device: root.device),
                   let record = candidate(location.category, parent: parent, name: full.lastPathComponent),
-                  record.file.bytes == item.allocatedBytes, record.stamp.size == item.logicalBytes else { return nil }
-            if let date = item.modifiedAt {
-                let observed = date.timeIntervalSince1970
-                guard observed.isFinite else { return nil }
-                let modified = Double(record.stamp.modified) + Double(record.stamp.modifiedNS) / 1e9
-                if observed.truncatingRemainder(dividingBy: 1) == 0 {
-                    guard observed == Double(record.stamp.modified) else { return nil }
-                } else {
-                    guard abs(observed - modified) < 0.000001 else { return nil }
-                }
-            }
+                  record.file.bytes == item.allocatedBytes, record.stamp.size == item.logicalBytes,
+                  Self.matchesModified(item.modifiedAt, stamp: record.stamp) else { return nil }
             queued[record.file.path] = record
             return record.file
         }
 
         let full = resolvedFilesystemPath(for: location.path, rawItemPath: item.path) as NSString
         guard let parent = try? Directory(full.deletingLastPathComponent, allowExternalOwner: true),
-              let probeStamp = try? parent.file(full.lastPathComponent, allowProtected: true) else { return nil }
-        if let expectedDir = item.isDirectory {
-            guard probeStamp.isDirectory == expectedDir else { return nil }
-        }
-        let resolvedCaution = CleanupCategory.caution(item, isDirectoryOverride: probeStamp.isDirectory, home: home)
+              let stamp = try? parent.file(full.lastPathComponent, allowProtected: true) else { return nil }
+        if let expectedDir = item.isDirectory, stamp.isDirectory != expectedDir { return nil }
+        let resolvedCaution = CleanupCategory.caution(item, isDirectoryOverride: stamp.isDirectory, home: home)
         guard let record = selectedCandidate(parent: parent, name: full.lastPathComponent,
                                              displayPath: location.path, bytes: item.allocatedBytes,
-                                             caution: resolvedCaution) else { return nil }
-        if !record.stamp.isDirectory {
-            let isDataless = (record.stamp.flags & UInt32(SF_DATALESS)) != 0
+                                             caution: resolvedCaution, precomputedStamp: stamp) else { return nil }
+        if !stamp.isDirectory {
+            let isDataless = (stamp.flags & UInt32(SF_DATALESS)) != 0
             if !isDataless {
-                guard record.file.bytes == item.allocatedBytes, record.stamp.size == item.logicalBytes else { return nil }
+                guard record.file.bytes == item.allocatedBytes, stamp.size == item.logicalBytes else { return nil }
             }
-            if let date = item.modifiedAt {
-                let observed = date.timeIntervalSince1970
-                guard observed.isFinite else { return nil }
-                let modified = Double(record.stamp.modified) + Double(record.stamp.modifiedNS) / 1e9
-                if observed.truncatingRemainder(dividingBy: 1) == 0 {
-                    // Full directory scans report whole-second mtime; probeFiles reports sub-second mtime.
-                    guard observed == Double(record.stamp.modified) else { return nil }
-                } else {
-                    guard abs(observed - modified) < 0.000001 else { return nil }
-                }
-            }
+            guard Self.matchesModified(item.modifiedAt, stamp: stamp) else { return nil }
         }
         queued[record.file.path] = record
         return record.file
@@ -655,65 +646,69 @@ package actor CleanupExecutor: CleanupStore {
 
     private static let maxDirectoryDepth = 128
 
-    /// Verifies mount boundaries, writability, and flags across a claimed directory tree before unlinking anything.
-    private static func preflightDirectoryTree(in parentFD: Int32, name: String, expectedDevice: dev_t, depth: Int) throws {
-        guard depth <= maxDirectoryDepth else { throw Blocked("Folder nesting is too deep to remove safely.") }
-        let dirFD = openat(parentFD, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
-        guard dirFD >= 0 else { throw Blocked("Can’t open folder for removal.") }
+    /// Lists a claimed directory on `expectedDevice` and closes its stream before returning to avoid
+    /// FD exhaustion and readdir/removal races.
+    private static func listClaimedDirectory(in parentFD: Int32, name: String, expectedDevice: dev_t,
+                                             verifyWritableAndFlags: Bool) throws -> [(name: String, isSubdir: Bool, isRegularFile: Bool)] {
+        let listFD = openat(parentFD, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+        guard listFD >= 0 else { throw Blocked("Can’t open folder for removal.") }
         var dirStat = stat()
-        guard fstat(dirFD, &dirStat) == 0, dirStat.st_dev == expectedDevice else {
-            close(dirFD)
+        guard fstat(listFD, &dirStat) == 0, dirStat.st_dev == expectedDevice else {
+            close(listFD)
             throw Blocked("Folder contains a mounted volume or filesystem.")
         }
-        guard faccessat(dirFD, ".", W_OK | X_OK, 0) == 0 else {
-            close(dirFD)
+        if verifyWritableAndFlags, faccessat(listFD, ".", W_OK | X_OK, 0) != 0 {
+            close(listFD)
             throw Blocked("Permission denied while checking folder contents.")
         }
-        let subdirs: [String]
-        do {
-            guard let stream = fdopendir(dirFD) else {
-                close(dirFD)
-                throw Blocked("Can’t read folder contents for removal.")
-            }
-            defer { closedir(stream) }
-            var foundSubdirs = [String]()
-            while true {
-                errno = 0
-                guard let entryPtr = readdir(stream) else {
-                    if errno != 0 { throw Blocked("Incomplete folder listing during check.") }
-                    break
-                }
-                let length = Int(entryPtr.pointee.d_namlen)
-                guard let entry = withUnsafeBytes(of: entryPtr.pointee.d_name, {
-                    String(bytes: $0.prefix(length), encoding: .utf8)
-                }) else {
-                    throw Blocked("Folder contains an unreadable filename.")
-                }
-                if entry == "." || entry == ".." { continue }
-                var st = stat()
-                guard fstatat(dirFD, entry, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
-                    throw Blocked("Folder contents changed during check.")
-                }
-                guard st.st_dev == expectedDevice else {
-                    throw Blocked("Folder contains a mounted volume or filesystem.")
-                }
-                guard st.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND) == 0 else {
-                    throw Blocked("Folder contains a locked or macOS-protected item.")
-                }
-                if (st.st_mode & S_IFMT) == S_IFDIR {
-                    foundSubdirs.append(entry)
-                }
-            }
-            subdirs = foundSubdirs
+        guard let stream = fdopendir(listFD) else {
+            close(listFD)
+            throw Blocked("Can’t read folder contents for removal.")
         }
-        // Stream is closed before recursing to avoid FD exhaustion on deep trees.
-        if !subdirs.isEmpty {
-            let reopenFD = openat(parentFD, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
-            guard reopenFD >= 0 else { throw Blocked("Folder changed during check.") }
-            defer { close(reopenFD) }
-            for sub in subdirs {
-                try preflightDirectoryTree(in: reopenFD, name: sub, expectedDevice: expectedDevice, depth: depth + 1)
+        defer { closedir(stream) }
+        var collected = [(name: String, isSubdir: Bool, isRegularFile: Bool)]()
+        while true {
+            errno = 0
+            guard let entryPtr = readdir(stream) else {
+                if errno != 0 { throw Blocked("Incomplete folder listing.") }
+                break
             }
+            let length = Int(entryPtr.pointee.d_namlen)
+            guard let entry = withUnsafeBytes(of: entryPtr.pointee.d_name, {
+                String(bytes: $0.prefix(length), encoding: .utf8)
+            }) else {
+                throw Blocked("Folder contains an unreadable filename.")
+            }
+            if entry == "." || entry == ".." { continue }
+            var st = stat()
+            guard fstatat(listFD, entry, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+                throw Blocked("Folder contents changed.")
+            }
+            guard st.st_dev == expectedDevice else {
+                throw Blocked("Folder contains a mounted volume or filesystem.")
+            }
+            if verifyWritableAndFlags,
+               st.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND) != 0 {
+                throw Blocked("Folder contains a locked or macOS-protected item.")
+            }
+            let type = st.st_mode & S_IFMT
+            collected.append((entry, type == S_IFDIR, type == S_IFREG))
+        }
+        return collected
+    }
+
+    /// Verifies mount boundaries, writability, and flags across a claimed directory tree before removing anything.
+    private static func preflightDirectoryTree(in parentFD: Int32, name: String, expectedDevice: dev_t, depth: Int) throws {
+        guard depth <= maxDirectoryDepth else { throw Blocked("Folder nesting is too deep to remove safely.") }
+        let entries = try listClaimedDirectory(in: parentFD, name: name, expectedDevice: expectedDevice,
+                                               verifyWritableAndFlags: true)
+        let subdirs = entries.filter(\.isSubdir)
+        guard !subdirs.isEmpty else { return }
+        let reopenFD = openat(parentFD, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+        guard reopenFD >= 0 else { throw Blocked("Folder changed during check.") }
+        defer { close(reopenFD) }
+        for sub in subdirs {
+            try preflightDirectoryTree(in: reopenFD, name: sub.name, expectedDevice: expectedDevice, depth: depth + 1)
         }
     }
 
@@ -721,47 +716,9 @@ package actor CleanupExecutor: CleanupStore {
     private static func removeDirectoryContents(in parentFD: Int32, name: String, expectedDevice: dev_t,
                                                 fileRemovalFlags: Int32, didUnlink: inout Bool, depth: Int = 0) throws {
         guard depth <= maxDirectoryDepth else { throw Blocked("Folder nesting is too deep to remove safely.") }
-        let entries: [(name: String, isSubdir: Bool, isRegularFile: Bool)]
-        do {
-            let listFD = openat(parentFD, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
-            guard listFD >= 0 else { throw Blocked("Can’t open folder for removal.") }
-            var dirStat = stat()
-            guard fstat(listFD, &dirStat) == 0, dirStat.st_dev == expectedDevice else {
-                close(listFD)
-                throw Blocked("Folder contains a mounted volume or filesystem.")
-            }
-            guard let stream = fdopendir(listFD) else {
-                close(listFD)
-                throw Blocked("Can’t read folder contents for removal.")
-            }
-            defer { closedir(stream) }
-            var collected = [(name: String, isSubdir: Bool, isRegularFile: Bool)]()
-            while true {
-                errno = 0
-                guard let entryPtr = readdir(stream) else {
-                    if errno != 0 { throw Blocked("Incomplete folder listing during removal.") }
-                    break
-                }
-                let length = Int(entryPtr.pointee.d_namlen)
-                guard let entry = withUnsafeBytes(of: entryPtr.pointee.d_name, {
-                    String(bytes: $0.prefix(length), encoding: .utf8)
-                }) else {
-                    throw Blocked("Folder contains an unreadable filename.")
-                }
-                if entry == "." || entry == ".." { continue }
-                var st = stat()
-                guard fstatat(listFD, entry, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
-                    throw Blocked("Folder contents changed during removal.")
-                }
-                guard st.st_dev == expectedDevice else {
-                    throw Blocked("Folder contains a mounted volume or filesystem.")
-                }
-                let type = st.st_mode & S_IFMT
-                collected.append((entry, type == S_IFDIR, type == S_IFREG))
-            }
-            entries = collected
-        }
-        // Stream is closed before recursing or removing entries to avoid iteration races and FD exhaustion.
+        let entries = try listClaimedDirectory(in: parentFD, name: name, expectedDevice: expectedDevice,
+                                               verifyWritableAndFlags: false)
+        guard !entries.isEmpty else { return }
         let dirFD = openat(parentFD, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
         guard dirFD >= 0 else { throw Blocked("Can’t open folder for removal.") }
         defer { close(dirFD) }
