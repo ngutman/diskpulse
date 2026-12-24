@@ -166,10 +166,8 @@ swift test
 if [[ "$MODE" == "default" || "$MODE" == "release" ]]; then
   step "5/6 Thread Sanitizer (CoreRegressionTests + SettingsFuzzTests + Cleanup)"
   TSAN_SCRATCH="$ROOT_DIR/.build/tsan-check"
-  swift test --sanitize=thread --scratch-path "$TSAN_SCRATCH" --filter CoreRegressionTests
-  swift test --sanitize=thread --scratch-path "$TSAN_SCRATCH" --filter Cleanup
-  swift test --sanitize=thread --scratch-path "$TSAN_SCRATCH" --filter SettingsFuzzTests/testRapidSettingsToggleOrderingRaceFuzz
-  swift test --sanitize=thread --scratch-path "$TSAN_SCRATCH" --filter SettingsFuzzTests/testBombadilStatefulSettingsAndCoordinatorFuzz
+  swift test --sanitize=thread --scratch-path "$TSAN_SCRATCH" --filter \
+    'CoreRegressionTests|Cleanup|SettingsFuzzTests/testRapidSettingsToggleOrderingRaceFuzz|SettingsFuzzTests/testBombadilStatefulSettingsAndCoordinatorFuzz'
 else
   echo ""
   echo "==> [gate] 5/6 Thread Sanitizer skipped (--fast / --pre-commit)"

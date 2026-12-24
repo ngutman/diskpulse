@@ -8,7 +8,11 @@ package actor CleanupExecutor: CleanupStore {
 
     private struct Blocked: Error {
         let reason: String
-        init(_ reason: String) { self.reason = reason }
+        let partial: Bool
+        init(_ reason: String, partial: Bool = false) {
+            self.reason = reason
+            self.partial = partial
+        }
     }
 
     private struct Fingerprint: Equatable {
@@ -69,7 +73,7 @@ package actor CleanupExecutor: CleanupStore {
         }
     }
 
-    private final class Directory {
+    private final class Directory: @unchecked Sendable {
         let fd: Int32
         let path: String
         let inode: ino_t
@@ -164,6 +168,7 @@ package actor CleanupExecutor: CleanupStore {
     private var reviewGeneration = UUID()
     private var imageCheck: Task<[String]?, Never>?
     private var imageProbe: @Sendable () async -> [String]? = { await APFSVolumeCollector.attachedDiskImages() }
+    private var readingProbe: (@Sendable () async -> CleanupReading?)?
     private var entryLimit = 12_000
     private var projectLimit = 200
 
@@ -191,10 +196,14 @@ package actor CleanupExecutor: CleanupStore {
     private var beforeUnlink: (@Sendable () -> Void)?
     func setBeforeUnlink(_ hook: @escaping @Sendable () -> Void) { beforeUnlink = hook }
     /// Isolated fixtures use the same descriptor operations, including their own .Trash.
+    /// Avoid spawning external `hdiutil`/`diskutil` subprocesses by default in unit fixtures;
+    /// tests covering mounted images override `imageProbe` explicitly.
     init(fixtureHome: String, exclusions: [String] = [], beforeClaim: (@Sendable () throws -> Void)? = nil) {
         self.beforeClaim = beforeClaim
         home = fixtureHome
         self.exclusions = CleanupExclusions(home: home, paths: exclusions)
+        imageProbe = { [] }
+        readingProbe = { CleanupReading(container: "fixture", capacity: 1_000_000_000_000, free: 500_000_000_000) }
     }
     #endif
 
@@ -594,7 +603,6 @@ package actor CleanupExecutor: CleanupStore {
         guard claimed == true else {
             throw Blocked(claimed == nil ? "Excluded in Settings." : "Couldn’t secure the selected file.")
         }
-        var partiallyRemoved = false
         do {
             guard let captured = try? holding.file(name, allowProtected: allowProtected), record.stamp.matchesMove(captured) else {
                 throw Blocked("File changed during the move.")
@@ -626,21 +634,23 @@ package actor CleanupExecutor: CleanupStore {
                         throw Blocked(errno == EEXIST ? "Destination already exists. Nothing overwritten." : "Move denied or unavailable.")
                     }
                 case .remove:
+                    var didUnlink = false
                     if record.stamp.isDirectory {
                         try Self.preflightDirectoryTree(in: holding.fd, name: name, expectedDevice: source.device, depth: 0)
                         try Self.removeDirectoryContents(in: holding.fd, name: name, expectedDevice: source.device,
-                                                         fileRemovalFlags: removalFlags, didUnlink: &partiallyRemoved)
+                                                         fileRemovalFlags: removalFlags, didUnlink: &didUnlink)
                     }
                     guard unlinkat(holding.fd, name, flags) == 0 else {
-                        throw Blocked(errno == EBUSY ? "File in use." : "Deletion failed.")
+                        throw Blocked(errno == EBUSY ? "File in use." : "Deletion failed.", partial: didUnlink)
                     }
                 }
             }
             guard committed != nil else { throw Blocked("Excluded in Settings.") }
         } catch {
+            let blocked = error as? Blocked
             throw rollBack(record, source, holding,
-                           reason: (error as? Blocked)?.reason ?? "Operation failed.",
-                           partiallyRemoved: partiallyRemoved)
+                           reason: blocked?.reason ?? "Operation failed.",
+                           partiallyRemoved: blocked?.partial == true)
         }
     }
 
@@ -715,27 +725,31 @@ package actor CleanupExecutor: CleanupStore {
     /// Recursively empties a directory that has already been privately claimed inside `holding.fd`.
     private static func removeDirectoryContents(in parentFD: Int32, name: String, expectedDevice: dev_t,
                                                 fileRemovalFlags: Int32, didUnlink: inout Bool, depth: Int = 0) throws {
-        guard depth <= maxDirectoryDepth else { throw Blocked("Folder nesting is too deep to remove safely.") }
-        let entries = try listClaimedDirectory(in: parentFD, name: name, expectedDevice: expectedDevice,
-                                               verifyWritableAndFlags: false)
-        guard !entries.isEmpty else { return }
-        let dirFD = openat(parentFD, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
-        guard dirFD >= 0 else { throw Blocked("Can’t open folder for removal.") }
-        defer { close(dirFD) }
-        for item in entries {
-            let entry = item.name
-            if item.isSubdir {
-                try removeDirectoryContents(in: dirFD, name: entry, expectedDevice: expectedDevice,
-                                            fileRemovalFlags: fileRemovalFlags, didUnlink: &didUnlink, depth: depth + 1)
+        do {
+            guard depth <= maxDirectoryDepth else { throw Blocked("Folder nesting is too deep to remove safely.") }
+            let entries = try listClaimedDirectory(in: parentFD, name: name, expectedDevice: expectedDevice,
+                                                   verifyWritableAndFlags: false)
+            guard !entries.isEmpty else { return }
+            let dirFD = openat(parentFD, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+            guard dirFD >= 0 else { throw Blocked("Can’t open folder for removal.") }
+            defer { close(dirFD) }
+            for item in entries {
+                let entry = item.name
+                if item.isSubdir {
+                    try removeDirectoryContents(in: dirFD, name: entry, expectedDevice: expectedDevice,
+                                                fileRemovalFlags: fileRemovalFlags, didUnlink: &didUnlink, depth: depth + 1)
+                }
+                let entryFlags: Int32 = item.isSubdir ? AT_REMOVEDIR : (item.isRegularFile ? fileRemovalFlags : 0)
+                guard unlinkat(dirFD, entry, entryFlags) == 0 else {
+                    throw Blocked(errno == EBUSY ? "File in use inside folder." :
+                        (errno == EACCES || errno == EPERM
+                            ? "Permission denied while removing folder contents."
+                            : "Deletion failed while removing folder contents."))
+                }
+                didUnlink = true
             }
-            let entryFlags: Int32 = item.isSubdir ? AT_REMOVEDIR : (item.isRegularFile ? fileRemovalFlags : 0)
-            guard unlinkat(dirFD, entry, entryFlags) == 0 else {
-                throw Blocked(errno == EBUSY ? "File in use inside folder." :
-                    (errno == EACCES || errno == EPERM
-                        ? "Permission denied while removing folder contents."
-                        : "Deletion failed while removing folder contents."))
-            }
-            didUnlink = true
+        } catch let blocked as Blocked where didUnlink && !blocked.partial {
+            throw Blocked(blocked.reason, partial: true)
         }
     }
 
@@ -770,6 +784,7 @@ package actor CleanupExecutor: CleanupStore {
     }
 
     package func reading() async -> CleanupReading? {
+        if let readingProbe { return await readingProbe() }
         if let reading = await APFSVolumeCollector.cleanupReading() { return reading }
         guard let snapshot = try? await collector.collectContainerSnapshot() else { return nil }
         return CleanupReading(container: snapshot.containerReference, capacity: snapshot.capacityCeilingBytes,
